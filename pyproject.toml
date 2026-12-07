@@ -68,9 +68,9 @@ amd = [
   # AMD runs RF-DETR through the rfdetr torch model (ROCm), not ONNX/MIGraphX,
   # which sidesteps the Windows-only MIGraphX wheels (see issue #240).
   "rfdetr==1.8.3",
-  # Newer transformers imports FSDP while resolving AutoBackbone, but the
-  # Windows ROCm torch wheel intentionally has no distributed_c10d extension.
-  "transformers==5.1.0",
+  # Keep this pin tested with RF-DETR: some Transformers releases eagerly
+  # import distributed code unavailable in Windows ROCm Torch.
+  "transformers==5.10.1",
   "numpy==2.4.4",
   # LTX kernels: the same wheels carry prebuilt HIP backends (Linux and Windows).
   "comfy-kitchen==0.2.38",
