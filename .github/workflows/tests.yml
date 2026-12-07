@@ -36,13 +36,13 @@ jobs:
       - name: Python packages
         run: |
           python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install -e . pytest pytest-timeout
+          python -m pip install -e . pytest pytest-timeout comfy-kitchen==0.2.38
       - name: Tests
         # .github/ci-skip.txt lists tests that need what CI doesn't have (an NVIDIA GPU, the private
         # protection submodule), one pytest --ignore/--deselect argument per line, each with its reason.
         run: |
           mapfile -t skips < <(grep -Ev '^[[:space:]]*(#|$)' .github/ci-skip.txt)
-          xvfb-run -a python -m pytest -m "not slow" -rfE \
+          xvfb-run -a -s "-screen 0 1920x1080x24" python -m pytest -m "not slow" -rfE \
             --timeout 600 --timeout-method thread "${skips[@]}" tests
 
   windows-player:
