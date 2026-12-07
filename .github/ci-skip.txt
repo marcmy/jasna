@@ -19,10 +19,13 @@
 --deselect=tests/test_main_validation.py::test_ltx_auto_split_runs_the_whole_video_with_fmp4_and_the_options_of_its_small_mosaics
 --deselect=tests/test_video_encoder_unit.py::test_encode_worker_failure_is_raised_when_the_output_closes
 
-# Test torch.compile, which Jasna leaves off without Triton (only CUDA builds of PyTorch bring it).
+# Need Triton (only CUDA builds of PyTorch bring it): torch.compile, which Jasna leaves off without it,
+# and LTX, which stops with "needs triton" before the INT8 attention check these tests look at.
 --deselect=tests/test_tensor_utils.py::test_compile_static_compiles_fp16_everywhere_and_bf16_from_sm80
 --deselect=tests/test_ltx_transformer.py::test_compiled_functions_fail_instead_of_running_eager_past_the_recompile_limit
 --deselect=tests/test_ltx_vae.py::test_decoder_blocks_compile_once_with_static_shapes
+--deselect=tests/test_ltx_transformer.py::test_ltx_refuses_a_device_without_int8_attention
+--deselect=tests/test_ltx_transformer.py::test_ltx_names_why_the_int8_attention_extension_did_not_load
 
 # Need TensorRT (NVIDIA only, not installed in CI).
 --deselect=tests/test_rfdetr_postprocess.py::TestRfDetrCall::test_call_returns_detections

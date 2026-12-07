@@ -32,7 +32,7 @@ jobs:
       - name: System packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb ffmpeg fonts-dejavu-core
+          sudo apt-get install -y --no-install-recommends xvfb ffmpeg fonts-dejavu-core fonts-thai-tlwg
       - name: Python packages
         run: |
           python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
