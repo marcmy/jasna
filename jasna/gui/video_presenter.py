@@ -7,6 +7,8 @@ which caps them at 30 FPS: Tk copies each frame through a Tcl photo image.
 
 from __future__ import annotations
 
+import tkinter as tk
+
 from PIL import Image, ImageTk
 
 from jasna.gui.raw_player import FrameFormat, PlayerFrame, TimestampFrameBuffer
@@ -19,6 +21,11 @@ class TkVideoPresenter:
     tick_seconds = 1 / 60
 
     def __init__(self, surface) -> None:
+        if "image" not in surface.keys():
+            # A plain frame (the surface the Windows presenter paints on): draw in a label filling it.
+            label = tk.Label(surface, background="#000000", borderwidth=0, highlightthickness=0)
+            label.place(x=0, y=0, relwidth=1, relheight=1)
+            surface = label
         self._surface = surface
         self._current: PlayerFrame | None = None
         self._source: tuple[TimestampFrameBuffer, object, int] | None = None
