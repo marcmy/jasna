@@ -30,4 +30,8 @@
 --deselect=tests/test_rfdetr_postprocess.py::TestRfDetrCall::test_fixed_batch_model_pads_and_chunks
 --deselect=tests/test_rfdetr_postprocess.py::TestRfDetrPreprocess::test_frames_are_resized_and_normalized_with_imagenet_statistics
 --deselect=tests/test_rfdetr_postprocess.py::TestRfDetrPreprocess::test_normalization_tensors_are_reused_per_dtype
---deselect=tests/test_yolo_tensorrt_compilation.py::test_compile_yolo_to_tensorrt_engine_exports_when_missing
+
+# Need an NVIDIA GPU: they pass on one and fail the same way on main without it.
+--deselect=tests/test_gui_segments.py::test_processor_passes_frozen_segments_to_video_job
+--deselect=tests/test_gui_segments.py::test_processor_uses_each_videos_detection_and_projection_overrides
+--deselect=tests/test_gui_segments.py::test_pinned_video_runs_with_its_preset_and_its_own_overrides_on_top
