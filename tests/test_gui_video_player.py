@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import queue
+import sys
 import threading
 from fractions import Fraction
 from types import SimpleNamespace
@@ -647,3 +648,90 @@ def test_gdi_presenter_paints_the_due_frame_at_each_refresh_and_holds_on_pause()
     finally:
         gdi.vblank.release()
         presenter.close()
+
+
+def _window_pixel(hwnd: int, x: int, y: int) -> int | None:
+    """The window's pixel at (x, y) as 0x00BBGGRR, or None when Windows can't read it."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32")
+    gdi32 = ctypes.WinDLL("gdi32")
+    user32.GetDC.argtypes = [wintypes.HWND]
+    user32.GetDC.restype = wintypes.HDC
+    user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    gdi32.GetPixel.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+    gdi32.GetPixel.restype = wintypes.DWORD
+    dc = user32.GetDC(hwnd)
+    try:
+        value = gdi32.GetPixel(dc, x, y)
+    finally:
+        user32.ReleaseDC(hwnd, dc)
+    return None if value == 0xFFFFFFFF else int(value)
+
+
+def _wait_for_pixel(root, hwnd: int, expected: int) -> int | None:
+    import time
+
+    deadline = time.monotonic() + 5
+    value = None
+    while time.monotonic() < deadline:
+        root.update()
+        value = _window_pixel(hwnd, 10, 10)
+        if value == expected:
+            break
+        time.sleep(0.02)
+    return value
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="paints with Windows GDI")
+def test_gdi_presenter_paints_frames_on_a_real_window(tk_root) -> None:
+    import tkinter as tk
+
+    import torch
+
+    from jasna.gui.preview_frames import gpu_frame_pixels
+
+    def frame(seconds: float, rgb: tuple[int, int, int]) -> PlayerFrame:
+        image = torch.tensor(rgb, dtype=torch.uint8).view(3, 1, 1).expand(3, 36, 63).contiguous()
+        pixels, width = gpu_frame_pixels(image, (63, 36), bgr=True, row_align=4)
+        return PlayerFrame(seconds, pixels, 1, width=width, bgr=True)
+
+    tk_root.geometry("200x120+50+50")
+    surface = tk.Frame(tk_root, background="", width=63, height=36, borderwidth=0, highlightthickness=0)
+    surface.place(x=0, y=0, width=63, height=36)
+    tk_root.update()
+    presenter = windows_playback.GdiVideoPresenter(surface)
+    try:
+        hwnd = int(surface.winfo_id())
+        presenter.show(frame(0.0, (255, 0, 0)))
+        red = _wait_for_pixel(tk_root, hwnd, 0x0000FF)
+        if red is None:
+            pytest.skip("this Windows session can't read window pixels back")
+        assert red == 0x0000FF
+
+        frame_buffer = raw_player.TimestampFrameBuffer()
+        frame_buffer.reset(1)
+        frame_buffer.put(frame(0.5, (0, 0, 255)), threading.Event())
+        presenter.play(frame_buffer, lambda: 1.0, 1)
+        assert _wait_for_pixel(tk_root, hwnd, 0xFF0000) == 0xFF0000
+        assert frame_buffer.empty()
+    finally:
+        presenter.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows display timing")
+def test_windows_vblank_wait_answers_on_a_real_window(tk_root) -> None:
+    import time
+
+    tk_root.update()
+    gdi = windows_playback._Gdi()
+    try:
+        started = time.perf_counter()
+        kinds = [gdi.wait_for_vblank(int(tk_root.winfo_id())) for _ in range(5)]
+        elapsed = time.perf_counter() - started
+    finally:
+        gdi.close()
+
+    assert set(kinds) <= {"vblank", "compositor", None}
+    assert elapsed < 2
