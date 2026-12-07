@@ -13,6 +13,7 @@ from PIL import Image
 
 from factories import pick, tk_event, video_metadata
 from jasna.gui import raw_player
+from jasna.gui import scaling
 from jasna.gui import video_player as video_player_module
 from jasna.gui import windows_playback
 from jasna.gui.locales import t
@@ -179,8 +180,10 @@ def test_player_window_is_centered_on_screen(player) -> None:
 
     size, x, y = dialog.geometry().split("+")
     width, height = (int(value) for value in size.split("x"))
-    assert abs(int(x) - (dialog.winfo_screenwidth() - width) // 2) <= 1
-    assert abs(int(y) - (dialog.winfo_screenheight() - height) // 2) <= 1
+    # Centered in the work area: on Windows that leaves out the taskbar.
+    area_x, area_y, area_width, area_height = scaling.screen_rect(dialog)
+    assert abs(int(x) - (area_x + (area_width - width) // 2)) <= 1
+    assert abs(int(y) - (area_y + (area_height - height) // 2)) <= 1
 
 
 def test_initial_path_is_probed_but_not_played(player) -> None:
@@ -243,7 +246,9 @@ def test_closing_while_playing_stops_the_worker_first(player) -> None:
     assert closed == [True]
 
 
-def test_same_sized_frames_reuse_the_scaled_tk_image(player) -> None:
+def test_same_sized_frames_reuse_the_scaled_tk_image(player, monkeypatch) -> None:
+    # The Tk presenter is the one used off Windows; force it so this runs there too.
+    monkeypatch.setattr(video_player_module, "create_video_presenter", TkVideoPresenter)
     dialog, _closed = player()
     presenter = dialog._presenter
     first = PlayerFrame.from_image(0.0, Image.new("RGB", (640, 360), "red"), 0)
