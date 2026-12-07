@@ -1,3 +1,11 @@
 # Tests CI can't run, one pytest argument per line (--ignore=FILE or --deselect=NODE_ID).
 # Say why above each group. Only for what the runners lack: an NVIDIA GPU, or the private
 # jasna/protection submodule, which is not cloned in CI. Never add a test that fails for another reason.
+
+# Need Triton, which only ships with CUDA builds of PyTorch (CI installs the CPU build).
+--ignore=tests/test_benchmark_ltx_decoder_kernels.py
+--ignore=tests/test_ltx_vae_diffusion_gpu.py
+--ignore=tests/test_ltx_vae_gpu.py
+
+# Import jasna.protection (private submodule, not cloned in CI).
+--ignore=tests/test_ltx_storage_cleanup.py
