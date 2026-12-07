@@ -19,6 +19,7 @@ from jasna.gui.models import AppSettings, JobItem
 from jasna.gui.raw_player import PlayerFrame
 from jasna.gui.player_settings_card import available_player_secondary_restorations
 from jasna.gui.video_player import VideoPlayerDialog, format_player_time
+from jasna.gui.video_presenter import TkVideoPresenter
 
 
 def test_format_player_time_handles_minutes_and_hours() -> None:
@@ -86,16 +87,19 @@ def test_player_timer_resolution_does_nothing_off_windows(monkeypatch) -> None:
     load_timer.assert_not_called()
 
 
-def test_native_video_renderer_is_windows_only(monkeypatch) -> None:
+def test_native_video_presenter_is_windows_only(monkeypatch) -> None:
     monkeypatch.setattr(windows_playback.sys, "platform", "linux")
 
-    assert windows_playback.create_native_video_renderer(object()) is None
+    assert windows_playback.create_native_video_presenter(object()) is None
 
 
 class _FakePlayerWorker:
     """Stands in for the decode/restore worker: records the positions it is asked to play from."""
 
-    def __init__(self, path, metadata, settings, frame_buffer, *, max_size, on_stopped):
+    def __init__(self, path, metadata, settings, frame_buffer, *, max_size, on_stopped, frame_format=None):
+        self.path = path
+        self.frame_buffer = frame_buffer
+        self.frame_format = frame_format
         self.settings = settings
         self.events: queue.SimpleQueue = queue.SimpleQueue()
         self.positions: list[float] = []
@@ -107,6 +111,7 @@ class _FakePlayerWorker:
 
     def play_from(self, seconds: float) -> int:
         self.positions.append(seconds)
+        self.frame_buffer.reset(len(self.positions))
         return len(self.positions)
 
     def reload_from(self, settings: AppSettings, seconds: float) -> int:
@@ -125,15 +130,17 @@ _METADATA = video_metadata(fps=24, num_frames=2400, video_width=1920, video_heig
 
 
 @pytest.fixture
-def player(tk_root, monkeypatch):
+def player(tk_root, monkeypatch, user_config_dir):
     """A real player dialog whose probe returns ``_METADATA`` and whose worker is a fake."""
     monkeypatch.setattr(raw_player, "get_video_meta_data", lambda _path: _METADATA)
     monkeypatch.setattr(video_player_module, "RawPlayerWorker", _FakePlayerWorker)
     monkeypatch.setattr(raw_player, "source_has_audio", lambda _path: False)
     closed: list[bool] = []
 
-    def open_player(settings: AppSettings = AppSettings(), initial_path: Path | None = None):
-        dialog = VideoPlayerDialog(tk_root, settings, initial_path=initial_path, on_closed=lambda: closed.append(True))
+    def open_player(settings: AppSettings = AppSettings(), initial_path: Path | None = None, **kwargs):
+        dialog = VideoPlayerDialog(
+            tk_root, settings, initial_path=initial_path, on_closed=lambda: closed.append(True), **kwargs
+        )
         return dialog, closed
 
     return open_player
@@ -182,7 +189,7 @@ def test_initial_path_is_probed_but_not_played(player) -> None:
     _run_posted_work(dialog)
 
     assert dialog._file_label.cget("text") == "queued.mp4"
-    assert dialog._video_surface.cget("text") == t("player_ready_to_play")
+    assert dialog._message.cget("text") == t("player_ready_to_play")
     assert dialog._play_btn.cget("state") == "normal"
     assert dialog._worker is None
 
@@ -235,18 +242,20 @@ def test_closing_while_playing_stops_the_worker_first(player) -> None:
     assert closed == [True]
 
 
-def test_same_sized_frames_reuse_the_scaled_tk_image(player, monkeypatch) -> None:
-    monkeypatch.setattr(video_player_module, "create_native_video_renderer", lambda _host: None)
+def test_same_sized_frames_reuse_the_scaled_tk_image(player) -> None:
     dialog, _closed = player()
-    first = PlayerFrame(0.0, Image.new("RGB", (640, 360), "red"), 0)
-    second = PlayerFrame(0.0, Image.new("RGB", (640, 360), "blue"), 0)
+    presenter = dialog._presenter
+    first = PlayerFrame.from_image(0.0, Image.new("RGB", (640, 360), "red"), 0)
+    second = PlayerFrame.from_image(0.0, Image.new("RGB", (640, 360), "blue"), 0)
 
     dialog._show_frame(first)
-    photo = dialog._photo
+    photo = presenter._photo
     dialog._show_frame(second)
 
-    assert dialog._photo is photo
+    assert isinstance(presenter, TkVideoPresenter)
+    assert presenter._photo is photo
     assert (photo.width(), photo.height()) == dialog._view_size
+    assert dialog._video_surface.winfo_manager() == "place"
 
 
 def test_fullscreen_hides_chrome_and_shows_controls_at_the_bottom_edge(player) -> None:
@@ -397,3 +406,244 @@ def test_player_settings_card_picks_model_threshold_and_falls_back_to_known_choi
     assert settings.detection_model == last_model
     assert settings.detection_score_threshold == pytest.approx(recommended_score_threshold(last_model), abs=0.05)
     assert changes == [True]
+
+
+def _frame(dialog, seconds: float, color: str = "red") -> PlayerFrame:
+    return PlayerFrame.from_image(seconds, Image.new("RGB", (64, 36), color), dialog._generation)
+
+
+def _deliver(dialog, *frames: PlayerFrame) -> None:
+    for frame in frames:
+        assert dialog._frame_buffer.put(frame, threading.Event())
+    dialog._tick_playback()
+
+
+def test_volume_and_mute_are_remembered_for_the_next_player(player) -> None:
+    dialog, _closed = player()
+    dialog._change_volume(-35)
+    dialog._toggle_mute()
+    dialog.request_close()
+
+    reopened, _closed = player()
+
+    assert round(reopened._volume.get()) == 45
+    assert reopened._volume_label.cget("text") == "45%"
+    assert reopened._mute.get() == 1
+    reopened.request_close()
+
+
+def test_seeking_keeps_the_picture_until_the_new_position_has_a_frame(player) -> None:
+    dialog, worker, _closed = _playing_dialog(player)
+    first = _frame(dialog, 0.0, "red")
+    _deliver(dialog, first)
+    assert dialog._presenter.current is first
+
+    dialog._seek_relative(30.0)
+
+    assert worker.positions == [0.0, 30.0]
+    assert dialog._presenter.current is first
+    assert dialog._video_surface.winfo_manager() == "place"
+    assert not dialog._message.winfo_manager()
+
+    arrived = _frame(dialog, 30.0, "blue")
+    _deliver(dialog, arrived)
+    assert dialog._presenter.current is arrived
+
+
+def test_pausing_keeps_the_picture_and_stops_taking_frames(player) -> None:
+    dialog, _worker, _closed = _playing_dialog(player)
+    shown = _frame(dialog, 0.0)
+    _deliver(dialog, shown, *(_frame(dialog, index / 24) for index in range(1, 48)))
+    assert dialog._playing
+
+    dialog._space_pressed()
+
+    assert dialog._presenter.current is shown
+    assert dialog._presenter._source is None
+    assert dialog._video_surface.winfo_manager() == "place"
+    assert dialog._play_btn.cget("text") == "▶"
+
+
+def test_frame_step_pauses_and_shows_the_next_frame(player) -> None:
+    dialog, _worker, _closed = _playing_dialog(player)
+    frames = [_frame(dialog, index / 24) for index in range(48)]
+    _deliver(dialog, *frames)
+
+    dialog._step_frame()
+    dialog._step_frame()
+
+    assert not dialog._desired_playing
+    assert dialog._presenter.current.seconds == pytest.approx(2 / 24)
+    assert dialog._current_seconds == pytest.approx(2 / 24)
+
+
+def test_player_continues_where_the_video_was_left(player) -> None:
+    dialog, _worker, _closed = _playing_dialog(player)
+    dialog._current_seconds = 65.0
+    dialog.request_close()
+    dialog._main_thread._run_pending()
+
+    reopened, _closed = player(initial_path=Path("/videos/clip.mp4"))
+    _run_posted_work(reopened)
+    assert reopened._status.cget("text") == t("player_resume_at", time="1:05")
+    reopened._play_btn.invoke()
+    assert reopened._worker.positions == [65.0]
+
+    reopened._seek_to_start()
+    assert reopened._worker.positions == [65.0, 0.0]
+
+
+def test_home_before_playing_starts_from_the_beginning(player) -> None:
+    dialog, _worker, _closed = _playing_dialog(player)
+    dialog._current_seconds = 65.0
+    dialog.request_close()
+    dialog._main_thread._run_pending()
+
+    reopened, _closed = player(initial_path=Path("/videos/clip.mp4"))
+    _run_posted_work(reopened)
+    reopened._seek_to_start()
+    reopened._play_btn.invoke()
+
+    assert reopened._worker.positions == [0.0]
+
+
+def test_initial_path_autoplays_in_the_standalone_player(player) -> None:
+    dialog, _closed = player(initial_path=Path("/videos/clip.mp4"), standalone=True, autoplay=True)
+    _run_posted_work(dialog)
+
+    assert dialog._worker is not None
+    assert dialog._worker.positions == [0.0]
+    assert dialog.title() == "clip.mp4 - " + t("player_title")
+    dialog.request_close()
+
+
+def test_time_label_toggles_to_the_time_left(player) -> None:
+    dialog, _closed = player(initial_path=Path("/videos/clip.mp4"))
+    _run_posted_work(dialog)
+
+    dialog._toggle_remaining_time()
+
+    assert dialog._time_label.cget("text") == "-1:40 / 1:40"
+
+
+def test_next_video_in_folder_stops_playback_and_plays_it(player, tmp_path) -> None:
+    for name in ("clip 10.mp4", "clip 2.mp4", "clip 1.mp4", "notes.txt"):
+        (tmp_path / name).touch()
+    dialog, _closed = player(initial_path=tmp_path / "clip 2.mp4", autoplay=True)
+    _run_posted_work(dialog)
+    worker = dialog._worker
+
+    dialog._open_sibling(1)
+    dialog._main_thread._run_pending()
+    _run_posted_work(dialog)
+
+    assert worker.closed
+    assert dialog._path == tmp_path / "clip 10.mp4"
+    assert dialog._worker is not worker and dialog._worker.positions == [0.0]
+
+
+def test_sibling_video_follows_file_manager_order(tmp_path) -> None:
+    for name in ("b.mkv", "a 10.mp4", "a 9.MP4", "readme.txt"):
+        (tmp_path / name).touch()
+
+    assert video_player_module.sibling_video(tmp_path / "a 9.MP4", 1) == tmp_path / "a 10.mp4"
+    assert video_player_module.sibling_video(tmp_path / "a 10.mp4", 1) == tmp_path / "b.mkv"
+    assert video_player_module.sibling_video(tmp_path / "a 9.MP4", -1) is None
+    assert video_player_module.sibling_video(tmp_path / "b.mkv", 1) is None
+
+
+def test_saved_frame_is_named_after_the_video_and_time() -> None:
+    assert video_player_module.frame_file_name(Path("/v/clip.mp4"), 3725.4) == "clip_1-02-05.png"
+
+
+def test_player_preferences_keep_recent_positions_worth_resuming(user_config_dir) -> None:
+    from jasna.gui.player_preferences import MAX_REMEMBERED_POSITIONS, PlayerPreferences
+
+    preferences = PlayerPreferences()
+    preferences.remember_position(Path("/v/a.mp4"), 60.0, 600.0)
+    preferences.remember_position(Path("/v/start.mp4"), 3.0, 600.0)
+    preferences.remember_position(Path("/v/end.mp4"), 595.0, 600.0)
+    for index in range(MAX_REMEMBERED_POSITIONS):
+        preferences.remember_position(Path(f"/v/{index}.mp4"), 30.0, 600.0)
+    preferences.remember_position(Path("/v/latest.mp4"), 45.0, 600.0)
+    preferences.save()
+
+    loaded = PlayerPreferences.load()
+    assert len(loaded.positions) == MAX_REMEMBERED_POSITIONS
+    assert loaded.resume_position(Path("/v/a.mp4"), 600.0) is None  # oldest, dropped
+    assert loaded.resume_position(Path("/v/start.mp4"), 600.0) is None
+    assert loaded.resume_position(Path("/v/end.mp4"), 600.0) is None
+    assert loaded.resume_position(Path("/v/latest.mp4"), 600.0) == 45.0
+
+
+class _FakeGdi:
+    """Stands in for the Windows calls: each vertical blank waits for the test to release it."""
+
+    def __init__(self) -> None:
+        self.painted: list = []
+        self.vblank = threading.Semaphore(0)
+        self.painted_event = threading.Event()
+
+    def wait_for_vblank(self, _hwnd):
+        self.vblank.acquire(timeout=5)
+        return "vblank"
+
+    def visible(self, _hwnd):
+        return True
+
+    def paint(self, _hwnd, frame):
+        self.painted.append(frame)
+        self.painted_event.set()
+
+    def close(self):
+        pass
+
+
+class _FakeSurface:
+    def winfo_id(self):
+        return 1
+
+    def bind(self, *_args, **_kwargs):
+        pass
+
+    def after_idle(self, callback):
+        callback()
+
+
+def _wait_painted(gdi: _FakeGdi, release_vblank: bool = False):
+    gdi.painted_event.clear()
+    if release_vblank:
+        gdi.vblank.release()
+    assert gdi.painted_event.wait(5)
+    return gdi.painted[-1]
+
+
+def test_gdi_presenter_paints_the_due_frame_at_each_refresh_and_holds_on_pause() -> None:
+    gdi = _FakeGdi()
+    presenter = windows_playback.GdiVideoPresenter(_FakeSurface(), gdi=gdi)
+    try:
+        frame_buffer = raw_player.TimestampFrameBuffer()
+        frame_buffer.reset(1)
+        frames = [PlayerFrame.from_image(index / 30, Image.new("RGB", (4, 4)), 1) for index in range(4)]
+        for frame in frames:
+            frame_buffer.put(frame, threading.Event())
+        clock = [0.0]
+
+        presenter.show(None)
+        assert _wait_painted(gdi) is None
+
+        presenter.play(frame_buffer, lambda: clock[0], 1)
+        assert _wait_painted(gdi, release_vblank=True) is frames[0]
+        clock[0] = 2 / 30 - presenter._refresh_seconds
+        assert _wait_painted(gdi, release_vblank=True) is frames[2]
+
+        presenter.hold()
+        clock[0] = 10.0
+        gdi.vblank.release()
+        presenter.redraw()
+        assert _wait_painted(gdi) is frames[2]
+        assert presenter.current is frames[2]
+        assert frame_buffer.peek() is frames[3]
+    finally:
+        gdi.vblank.release()
+        presenter.close()

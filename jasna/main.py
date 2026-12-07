@@ -698,6 +698,11 @@ def _main() -> None:
     escape_unencodable_output(sys.stdout, sys.stderr)
     parser = build_parser()
     args = parser.parse_args()
+    if args.player is not None:
+        from jasna.gui.player_app import run_player
+
+        run_player(Path(args.player) if args.player else None)
+        return
     if args.output is not None and Path(args.output) == STDOUT_OUTPUT:
         if sys.stdout.isatty():
             parser.error("--output - writes video for another program; pipe it, e.g. | x265 --y4m - -o out.hevc")

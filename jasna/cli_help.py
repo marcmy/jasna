@@ -204,6 +204,9 @@ CLI_HELP: dict[str, str] = {
     "stream_port": 'HTTP port for HLS streaming server (default: %(default)s)',
     "stream_segment_duration": 'HLS segment duration in seconds (default: %(default)s)',
     "no_browser": 'Do not open a browser window when starting streaming mode.',
+    "player": (
+        'Open only the Video Player window (no main window) and play VIDEO, if given.'
+    ),
     "lut": 'Path to a .cube color LUT (1D or 3D) applied on GPU before encoding.',
     "sharpen": (
         'Sharpen the picture on GPU before encoding, from 0 (off) to 1 (strongest). Matches the ffmpeg cas '

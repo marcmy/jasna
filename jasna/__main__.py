@@ -12,7 +12,13 @@ if __name__ == "__main__":
     os.environ.setdefault("OMP_WAIT_POLICY", "passive")
     os.environ.setdefault("CUDA_MODULE_LOADING", "LAZY")
 
+def _wants_player(argv: list[str]) -> bool:
+    return argv[1:2] == ["--player"]
+
+
 def _wants_cli(argv: list[str]) -> bool:
+    if _wants_player(argv):
+        return False
     if sys.platform == "win32":
         exe_stem = PureWindowsPath(argv[0]).stem.lower()
         if exe_stem in ("jasna-cli", "jasna-gui"):
@@ -122,6 +128,11 @@ if multiprocessing.parent_process() is None:
         if os.environ.get("JASNA_GUI_FONT_PROBE") != "1":
             drop_console_window()
         _preload_native_libs()
-        from jasna.gui import run_gui
+        if _wants_player(sys.argv):
+            from jasna.gui.player_app import player_video_argument, run_player
 
-        run_gui()
+            run_player(player_video_argument(sys.argv[2:]))
+        else:
+            from jasna.gui import run_gui
+
+            run_gui()

@@ -39,8 +39,8 @@ METADATA = video_metadata(
 )
 
 
-def _player_frame(seconds: float, generation: int = 1) -> PlayerFrame:
-    return PlayerFrame(seconds, raw_player.Image.new("RGB", (2, 2)), generation)
+def _player_frame(seconds: float, generation: int = 1, size: tuple[int, int] = (2, 2)) -> PlayerFrame:
+    return PlayerFrame.from_image(seconds, raw_player.Image.new("RGB", size), generation)
 
 
 @pytest.mark.parametrize(
@@ -108,7 +108,15 @@ def test_timestamp_buffer_preroll_accepts_short_eof_tail() -> None:
     assert frame_buffer.ready(0.5)
 
 
-def test_raw_writer_downsizes_before_building_image_and_caps_display_rate() -> None:
+@pytest.mark.parametrize(
+    ("frame_format", "pts", "kept"),
+    [
+        (raw_player.FrameFormat(), (100, 116, 117, 134), (0.0, 0.017, 0.034)),
+        (raw_player.FrameFormat(max_fps=30.0), (100, 116, 117, 134), (0.0, 0.034)),
+    ],
+    ids=["60fps", "30fps"],
+)
+def test_raw_writer_downsizes_before_building_image_and_caps_display_rate(frame_format, pts, kept) -> None:
     frame_buffer = TimestampFrameBuffer()
     frame_buffer.reset(4)
     writer = RawFrameWriter(
@@ -117,16 +125,69 @@ def test_raw_writer_downsizes_before_building_image_and_caps_display_rate() -> N
         threading.Event(),
         4,
         (80, 40),
+        frame_format=frame_format,
     )
     frame = torch.full((3, 100, 200), 20, dtype=torch.uint8)
 
-    writer.write(frame, 100)
-    writer.write(frame, 116)
-    writer.write(frame, 134)
+    for value in pts:
+        writer.write(frame, value)
 
-    assert frame_buffer.peek().image.size == (80, 40)
-    assert [frame_buffer.pop_due(0.0).seconds, frame_buffer.pop_due(1.0).seconds] == [0.0, pytest.approx(0.034)]
+    assert frame_buffer.peek().size == (80, 40)
+    assert [frame_buffer.pop_due(seconds).seconds for seconds in kept] == [pytest.approx(seconds) for seconds in kept]
     assert frame_buffer.empty()
+
+
+def test_raw_writer_makes_padded_bgr_rows_for_windows_bitmaps() -> None:
+    frame_buffer = TimestampFrameBuffer()
+    frame_buffer.reset(1)
+    writer = RawFrameWriter(
+        METADATA, frame_buffer, threading.Event(), 1, (5, 2), frame_format=raw_player.FrameFormat(bgr=True, row_align=4)
+    )
+    frame = torch.zeros((3, 2, 5), dtype=torch.uint8)
+    frame[0] = 200  # red
+    frame[2] = 10  # blue
+
+    writer.write(frame, 100)
+
+    shown = frame_buffer.peek()
+    assert shown.size == (5, 2)
+    assert shown.pixels.shape == (2, 8, 3)  # 5 * 3 bytes padded to 24
+    assert shown.pixels.flags["C_CONTIGUOUS"]
+    assert shown.pixels[0, 0].tolist() == [10, 0, 200]
+    assert shown.pixels[0, 5:].max() == 0
+    assert shown.rgb_image().size == (5, 2)
+    assert shown.rgb_image().getpixel((0, 0)) == (200, 0, 10)
+
+
+def test_timestamp_buffer_byte_budget_bounds_big_frames_and_still_lets_playback_start() -> None:
+    frame_buffer = TimestampFrameBuffer(max_bytes=3 * 100 * 100 * 3)
+    frame_buffer.reset(1)
+    cancel = threading.Event()
+    for index in range(3):
+        assert frame_buffer.put(_player_frame(index / 30, size=(100, 100)), cancel)
+
+    late = []
+    producer = threading.Thread(target=lambda: late.append(frame_buffer.put(_player_frame(0.1, size=(100, 100)), cancel)))
+    producer.start()
+    producer.join(0.2)
+    assert producer.is_alive()  # waits for room
+    assert frame_buffer.ready(1.5)  # the budget is full: start without 1.5 s
+
+    assert frame_buffer.pop_due(0.0).seconds == 0.0
+    producer.join(5)
+    assert late == [True]
+
+
+def test_timestamp_buffer_steps_to_the_frame_after_the_shown_one() -> None:
+    frame_buffer = TimestampFrameBuffer()
+    frame_buffer.reset(1)
+    cancel = threading.Event()
+    for seconds in (1.0, 1.04, 1.08):
+        frame_buffer.put(_player_frame(seconds), cancel)
+
+    assert frame_buffer.pop_after(1.0).seconds == pytest.approx(1.04)
+    assert frame_buffer.pop_after(1.04).seconds == pytest.approx(1.08)
+    assert frame_buffer.pop_after(1.08) is None
 
 
 def _worker(settings: AppSettings, frame_buffer: TimestampFrameBuffer | None = None, on_stopped=lambda: None):
@@ -332,7 +393,7 @@ def test_raw_pass_raises_a_worker_error_unless_cancelled(monkeypatch, cancelled)
 
 def test_software_clock_freezes_and_resumes(monkeypatch) -> None:
     now = [10.0]
-    monkeypatch.setattr(raw_player.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(raw_player.time, "perf_counter", lambda: now[0])
     clock = SoftwareClock()
     clock.seek(3.0)
     clock.play()
@@ -345,6 +406,7 @@ def test_software_clock_freezes_and_resumes(monkeypatch) -> None:
     clock.play()
     now[0] = 20.5
     assert clock.seconds() == pytest.approx(4.75)
+    assert clock.now() == pytest.approx(4.75)
 
 
 @pytest.mark.parametrize(("stdout", "expected"), [("1\n", True), ("", False)])
@@ -408,7 +470,7 @@ def test_probe_video_reports_an_unreadable_video(monkeypatch) -> None:
 def test_vlc_audio_clock_uses_audio_only_player(monkeypatch) -> None:
     calls: list[tuple] = []
     now = [10.0]
-    monkeypatch.setattr(raw_player.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(raw_player.time, "perf_counter", lambda: now[0])
 
     class FakeMedia:
         def add_option(self, option):
@@ -488,6 +550,9 @@ def test_vlc_audio_clock_uses_audio_only_player(monkeypatch) -> None:
     clock.play()
     now[0] = 20.5
     assert clock.seconds() == pytest.approx(2.25)
+    calls_before_now = len(calls)
+    assert clock.now() == pytest.approx(2.25)
+    assert len(calls) == calls_before_now  # now() never calls libVLC: the presenting thread reads it
     clock.set_muted(True)
     clock.close()
 
