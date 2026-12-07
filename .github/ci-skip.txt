@@ -1,0 +1,3 @@
+# Tests CI can't run, one pytest argument per line (--ignore=FILE or --deselect=NODE_ID).
+# Say why above each group. Only for what the runners lack: an NVIDIA GPU, or the private
+# jasna/protection submodule, which is not cloned in CI. Never add a test that fails for another reason.
