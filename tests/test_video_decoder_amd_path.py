@@ -1,4 +1,4 @@
-"""AMD decoding: batches decode on a prefetch thread, and AMF decodes like software."""
+"""AMD decode path: batches decode on a prefetch thread, and AMF decodes like software."""
 from __future__ import annotations
 
 import itertools
