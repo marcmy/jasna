@@ -72,7 +72,7 @@ amd = [
   "rfdetr==1.8.3",
   # Newer transformers imports FSDP while resolving AutoBackbone, but the
   # Windows ROCm torch wheel intentionally has no distributed_c10d extension.
-  "transformers==5.1.0",
+  "transformers==5.10.1",
   "numpy==2.4.4",
   # LTX kernels: the same wheels carry prebuilt HIP backends (Linux and Windows).
   "comfy-kitchen==0.2.38",
