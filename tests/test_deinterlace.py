@@ -75,7 +75,6 @@ def test_bwdif_plane_matches_ffmpeg_on_every_frame(pixel_format, dtype, peak, fi
         frames.append(frame)
     expected = _ffmpeg_bwdif(frames, field_order, mode)
     first_parity = 0 if field_order == "tff" else 1
-    sample_bytes = np.dtype(dtype).itemsize
     fields = _FIELDS[mode]
 
     assert len(expected) == count * len(fields)
@@ -91,7 +90,6 @@ def test_bwdif_plane_matches_ffmpeg_on_every_frame(pixel_format, dtype, peak, fi
                     field == 1,
                     (index == 0 and field == 0) or (index == count - 1 and field == 1),
                     peak,
-                    sample_bytes,
                 )
                 np.testing.assert_array_equal(
                     rebuilt.numpy(), _plane(expected[index * len(fields) + field], plane_index, dtype)

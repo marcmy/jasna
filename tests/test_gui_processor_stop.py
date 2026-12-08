@@ -171,6 +171,7 @@ def test_saved_progress_wins_over_file_conflict(tmp_path, monkeypatch, file_conf
         "jasna.gui.processor.build_video_session", lambda *_a, **_k: MagicMock(device=torch.device("cpu"))
     )
     monkeypatch.setattr("jasna.engine_compiler.ensure_engines_compiled", lambda *_a, **_k: None)
+    monkeypatch.setattr("jasna.media.video_encoder.gpu_encoder_failure", lambda *_a: None)
     job = JobItem(path=tmp_path / "clip.mp4")
     job.path.touch()
     if ranges in ("editor", "basicvsrpp_editor"):
