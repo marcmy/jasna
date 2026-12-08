@@ -6,6 +6,7 @@ import pytest
 
 from jasna.gui.job_history import load_history
 from jasna.gui.models import DEFAULT_OUTPUT_PATTERN, AppSettings, JobItem, JobStatus
+from jasna.accelerator import AcceleratorVendor
 from jasna.gui.processor import ProgressUpdate
 from factories import gui_processor, job_queue, video_metadata
 
@@ -171,7 +172,9 @@ def test_saved_progress_wins_over_file_conflict(tmp_path, monkeypatch, file_conf
         "jasna.gui.processor.build_video_session", lambda *_a, **_k: MagicMock(device=torch.device("cpu"))
     )
     monkeypatch.setattr("jasna.engine_compiler.ensure_engines_compiled", lambda *_a, **_k: None)
+    # Ranges restored with LTX need the GPU encoder: assume a working one, whatever torch build runs.
     monkeypatch.setattr("jasna.media.video_encoder.gpu_encoder_failure", lambda *_a: None)
+    monkeypatch.setattr("jasna.media.video_encoder.resolve_encoder_vendor", lambda *_a: AcceleratorVendor.NVIDIA)
     job = JobItem(path=tmp_path / "clip.mp4")
     job.path.touch()
     if ranges in ("editor", "basicvsrpp_editor"):
