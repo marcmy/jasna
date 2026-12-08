@@ -180,10 +180,11 @@ def test_saved_progress_wins_over_file_conflict(tmp_path, monkeypatch, file_conf
         restoration_model="basicvsrpp" if ranges == "basicvsrpp_editor" else "ltx", ltx_auto_split=ranges == "routing", codec="av1", encoder_cq=38,
         vr_mode="off", file_conflict=file_conflict,
     )
-    processor = gui_processor()
+    updates: list[ProgressUpdate] = []
+    processor = gui_processor(on_progress=updates.append)
 
     _run_queue(processor, [job], tmp_path, settings)
-    assert job.status is JobStatus.PENDING
+    assert job.status is JobStatus.PENDING, updates[-1].message
     output = tmp_path / "clip_restored.mp4"
     output.touch()
     _run_queue(processor, [job], tmp_path, settings)
