@@ -1,0 +1,98 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: "1"
+  # The private protection submodule is not cloned here: the suite runs as the public source does.
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  linux:
+    name: Linux (CPU)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb ffmpeg fonts-dejavu-core fonts-thai-tlwg
+      - name: Python packages
+        run: |
+          python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -e . pytest pytest-timeout comfy-kitchen==0.2.38
+      - name: Tests
+        # .github/ci-skip.txt lists tests that need what CI doesn't have (an NVIDIA GPU, the private
+        # protection submodule), one pytest --ignore/--deselect argument per line, each with its reason.
+        # The Linux (CUDA torch) job runs the tests in .github/ci-cuda-torch-tests.txt.
+        run: |
+          mapfile -t skips < <(grep -Ev '^[[:space:]]*(#|$)' .github/ci-skip.txt)
+          # Whole files must be ignored: they fail to import without Triton before any deselect applies.
+          while read -r test; do
+            if [[ $test == *.py ]]; then skips+=("--ignore=$test"); else skips+=("--deselect=$test"); fi
+          done < <(grep -Ev '^[[:space:]]*(#|$)' .github/ci-cuda-torch-tests.txt)
+          xvfb-run -a -s "-screen 0 1920x1080x24" python -m pytest -m "not slow" -rfE \
+            --timeout 600 --timeout-method thread "${skips[@]}" tests
+
+  linux-cuda-torch:
+    name: Linux (CUDA torch, no GPU)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb ffmpeg fonts-dejavu-core
+      - name: Python packages
+        # The CUDA torch build the nvidia extra pins (it brings Triton), and TensorRT, which installs without a GPU.
+        run: |
+          python -m pip install torch==2.12.1+cu130 torchvision==0.27.1+cu130 --index-url https://download.pytorch.org/whl/cu130
+          python -m pip install --extra-index-url https://pypi.nvidia.com -e . pytest pytest-timeout \
+            comfy-kitchen==0.2.38 tensorrt==10.16.1.11
+      - name: Tests
+        run: |
+          mapfile -t tests < <(grep -Ev '^[[:space:]]*(#|$)' .github/ci-cuda-torch-tests.txt)
+          xvfb-run -a -s "-screen 0 1920x1080x24" python -m pytest -m "not slow" -rfsE \
+            --timeout 600 --timeout-method thread "${tests[@]}"
+
+  windows-player:
+    name: Windows (video player)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Python packages
+        run: |
+          python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -e . pytest pytest-timeout
+      - name: Player tests
+        run: >-
+          python -m pytest -m "not slow" -rfsE
+          --timeout 600 --timeout-method thread
+          tests/test_gui_video_player.py tests/test_raw_player.py tests/test_preview_frames.py
+          tests/test_locales.py

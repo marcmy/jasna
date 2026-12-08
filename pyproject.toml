@@ -37,6 +37,7 @@ dependencies = [
 
 [project.scripts]
 jasna = "jasna.main:main"
+jasna-player = "jasna.gui.player_app:main"
 
 [project.optional-dependencies]
 nvidia = [

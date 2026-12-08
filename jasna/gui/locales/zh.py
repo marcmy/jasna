@@ -75,6 +75,16 @@ ZH = {
         "player_paused": "已暂停",
         "player_failed": "播放器失败：{message}",
         "player_stopping": "正在停止…",
+        "player_shortcuts": "快捷键",
+        "player_shortcuts_text": "空格或单击画面：播放 / 暂停\n双击、F 或 F11：全屏（Esc 退出）\n左 / 右方向键：后退 / 前进 5 秒\nShift+左 / Shift+右：后退 / 前进 30 秒\n. 或 Ctrl+右：下一帧\nHome：回到开头\n上 / 下方向键或鼠标滚轮：音量\nM：静音\nPage Up / Page Down：文件夹中的上一个 / 下一个视频\nCtrl+O：选择视频（也可拖放到播放器）\nAlt+I：将当前画面保存为 PNG\n单击时间：显示剩余时间",
+        "player_resume_at": "就绪 · 从 {time} 继续（Home：从头开始）",
+        "player_osd_volume": "音量 {volume}%",
+        "player_osd_muted": "已静音",
+        "player_no_more_videos": "此文件夹中没有更多视频",
+        "player_not_a_video": "不是视频文件",
+        "player_save_frame": "保存画面",
+        "player_png_files": "PNG 图片",
+        "player_frame_saved": "已保存 {name}",
         
         # Queue Panel
         "btn_add_files": "添加文件",

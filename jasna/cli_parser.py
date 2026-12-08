@@ -483,6 +483,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=CLI_HELP["no_browser"],
     )
+    streaming.add_argument(
+        "--player",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="VIDEO",
+        help=CLI_HELP["player"],
+    )
 
     encoding = parser.add_argument_group("Encoding")
     encoding.add_argument(
