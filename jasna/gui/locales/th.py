@@ -75,6 +75,16 @@ TH = {
         "player_paused": "หยุดชั่วคราว",
         "player_failed": "เครื่องเล่นล้มเหลว: {message}",
         "player_stopping": "กำลังหยุด…",
+        "player_shortcuts": "ปุ่มลัด",
+        "player_shortcuts_text": "Space หรือคลิกภาพ: เล่น / หยุดชั่วคราว\nดับเบิลคลิก, F หรือ F11: เต็มจอ (Esc เพื่อออก)\nซ้าย / ขวา: ถอยหลัง / เดินหน้า 5 วินาที\nShift+ซ้าย / Shift+ขวา: ถอยหลัง / เดินหน้า 30 วินาที\n. หรือ Ctrl+ขวา: เฟรมถัดไป\nHome: กลับไปที่จุดเริ่มต้น\nขึ้น / ลง หรือล้อเมาส์: ระดับเสียง\nM: ปิดเสียง\nPage Up / Page Down: วิดีโอก่อนหน้า / ถัดไปในโฟลเดอร์\nCtrl+O: เลือกวิดีโอ (หรือลากมาวางที่เครื่องเล่น)\nAlt+I: บันทึกเฟรมบนจอเป็น PNG\nคลิกที่เวลาเพื่อแสดงเวลาที่เหลือ",
+        "player_resume_at": "พร้อม · เล่นต่อที่ {time} (Home: เริ่มใหม่)",
+        "player_osd_volume": "ระดับเสียง {volume}%",
+        "player_osd_muted": "ปิดเสียง",
+        "player_no_more_videos": "ไม่มีวิดีโออื่นในโฟลเดอร์นี้",
+        "player_not_a_video": "ไม่ใช่ไฟล์วิดีโอ",
+        "player_save_frame": "บันทึกเฟรม",
+        "player_png_files": "รูปภาพ PNG",
+        "player_frame_saved": "บันทึก {name} แล้ว",
 
         # Queue Panel
         "btn_add_files": "เพิ่มไฟล์",

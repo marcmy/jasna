@@ -107,8 +107,18 @@ No output file is created.
 2. Click **Choose video**.
 3. Press play.
 
-- **Space**: play or pause. **Left/Right**: jump 30 seconds.
-- In full screen, move the mouse to the bottom edge to show the controls.
+- **Space** or a click on the picture: play or pause. Double-click, **F** or
+  **F11**: full screen (**Esc** leaves it). In full screen, move the mouse to the
+  bottom edge to show the controls.
+- **Left/Right**: jump 5 seconds; with **Shift**, 30 seconds. **Home**: back to
+  the start. **.** or **Ctrl+Right**: next frame.
+- **Up/Down** or the mouse wheel: volume. **M**: mute. The player remembers the
+  volume and mute.
+- **Page Up/Page Down**: previous or next video in the same folder. You can also
+  drop a video on the player. **Ctrl+O** chooses one.
+- **Alt+I** saves the frame on screen as a PNG. Click the time to show the time left.
+  **Shortcuts** lists all keys.
+- The player remembers where you stopped each video and continues there.
 - If you change the model, detection threshold or secondary restoration, playback
   restarts from the same position.
 - The status shows how many seconds are restored ahead. If it drops to zero
@@ -116,6 +126,12 @@ No output file is created.
   Audio waits until more frames are ready.
 - The player always uses BasicVSR++, not LTX.
 - It works only when the queue and the **Restore preview** are not running.
+
+To open only the player, without the main window, start Jasna with `--player`,
+optionally followed by a video: `jasna.exe --player "D:\Videos\clip.mp4"`. The video
+plays at once. Tip: make a shortcut to `jasna.exe`, add ` --player` to its target,
+and drop videos on the shortcut to play them. When Jasna is installed with pip,
+`jasna-player` does the same.
 
 ## Images, one by one
 

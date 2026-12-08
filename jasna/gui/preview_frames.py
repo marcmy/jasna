@@ -28,6 +28,17 @@ def preview_image(frame, max_size: tuple[int, int], *, lut_applier, stereo: str)
 def gpu_frame_image(frame, size: tuple[int, int]) -> Image.Image:
     """``frame`` (uint8 [3, H, W] on any device) as an RGB image of exactly ``size`` (width, height),
     resized on the frame's device so only the shown pixels are copied to the CPU."""
+    pixels, _width = gpu_frame_pixels(frame, size)
+    return Image.fromarray(pixels)
+
+
+def gpu_frame_pixels(frame, size: tuple[int, int], *, bgr: bool = False, row_align: int = 1):
+    """``frame`` (uint8 [3, H, W] on any device) as a C-contiguous ``(height, padded width, 3)``
+    uint8 array of exactly ``size`` (width, height), and that width.
+
+    The resize, the channel order (``bgr``) and the padding happen on the frame's device, so a
+    single copy of the shown pixels reaches the CPU. Each row is padded with black columns to a
+    multiple of ``row_align`` bytes, as Windows bitmaps need (4)."""
     import torch
     import torch.nn.functional as functional
 
@@ -41,5 +52,13 @@ def gpu_frame_image(frame, size: tuple[int, int]) -> Image.Image:
             mode="bilinear",
             align_corners=False,
         ).squeeze(0).round_().clamp_(0, 255).to(torch.uint8)
-    array = frame.to("cpu").permute(1, 2, 0).contiguous().numpy()
-    return Image.fromarray(array).copy()
+    if bgr:
+        frame = frame.flip(0)
+    shown_width = int(frame.shape[-1])
+    padded_width = shown_width
+    while (padded_width * 3) % max(1, int(row_align)):
+        padded_width += 1
+    if padded_width != shown_width:
+        frame = functional.pad(frame, (0, padded_width - shown_width))
+    pixels = frame.permute(1, 2, 0).contiguous().to("cpu").numpy()
+    return pixels, shown_width

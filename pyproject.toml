@@ -28,7 +28,8 @@ dependencies = [
   "jeepney; sys_platform == 'linux'",
   "python-vlc==3.0.21203",
   # Older versions cannot reconstruct YOLO checkpoints under the release's weights-only policy.
-  "ultralytics>=8.4.96,<8.5",
+  # 8.4.216 enumerates CUDA devices even for CPU exports (parse_device), which breaks CPU-only YOLO exports.
+  "ultralytics>=8.4.96,<8.4.216",
   # Not imported directly; ultralytics needs it to export YOLO models for TensorRT.
   "onnx",
   "cryptography>=42",
@@ -36,6 +37,7 @@ dependencies = [
 
 [project.scripts]
 jasna = "jasna.main:main"
+jasna-player = "jasna.gui.player_app:main"
 
 [project.optional-dependencies]
 nvidia = [

@@ -75,6 +75,16 @@ KO = {
         "player_paused": "일시 정지",
         "player_failed": "플레이어 실패: {message}",
         "player_stopping": "중지 중…",
+        "player_shortcuts": "단축키",
+        "player_shortcuts_text": "스페이스 또는 화면 클릭: 재생 / 일시 정지\n더블 클릭, F, F11: 전체 화면 (Esc로 나가기)\n← / →: 5초 뒤로 / 앞으로\nShift+← / Shift+→: 30초 뒤로 / 앞으로\n. 또는 Ctrl+→: 다음 프레임\nHome: 처음으로\n↑ / ↓ 또는 마우스 휠: 볼륨\nM: 음소거\nPage Up / Page Down: 폴더의 이전 / 다음 동영상\nCtrl+O: 동영상 선택 (플레이어에 끌어다 놓아도 됨)\nAlt+I: 화면의 프레임을 PNG로 저장\n시간 클릭: 남은 시간 표시",
+        "player_resume_at": "준비됨 · {time}부터 이어서 재생 (Home: 처음부터)",
+        "player_osd_volume": "볼륨 {volume}%",
+        "player_osd_muted": "음소거",
+        "player_no_more_videos": "이 폴더에 다른 동영상이 없습니다",
+        "player_not_a_video": "동영상 파일이 아닙니다",
+        "player_save_frame": "프레임 저장",
+        "player_png_files": "PNG 이미지",
+        "player_frame_saved": "{name} 저장됨",
 
         # Queue Panel
         "btn_add_files": "파일 추가",

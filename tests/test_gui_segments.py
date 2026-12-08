@@ -47,7 +47,13 @@ def _run_one_job(job: JobItem, settings: AppSettings, presets: dict[str, AppSett
     """Run ``job`` through a real processor queue and return the pipeline call it made."""
     presets = presets or {}
     processor = gui_processor(**callbacks)
-    with patch.object(processor, "_run_pipeline") as run_pipeline:
+    # The job's config is resolved before the pipeline runs: assume a working GPU encoder and
+    # installed detection weights, so only the queue's own choices are tested.
+    with (
+        patch("jasna.media.video_encoder.gpu_encoder_failure", return_value=None),
+        patch("jasna.mosaic.detection_registry.require_detection_model_weights", side_effect=lambda name: Path(f"{name}.onnx")),
+        patch.object(processor, "_run_pipeline") as run_pipeline,
+    ):
         processor.start(job_queue([job]), settings, output_folder="", output_pattern="{original}_restored.mp4", presets=presets)
         processor.join(timeout=5.0)
     return run_pipeline.call_args

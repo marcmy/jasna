@@ -75,6 +75,16 @@ EN = {
         "player_paused": "Paused",
         "player_failed": "Player failed: {message}",
         "player_stopping": "Stopping…",
+        "player_shortcuts": "Shortcuts",
+        "player_shortcuts_text": "Space or click the picture: play / pause\nDouble-click, F or F11: full screen (Esc leaves it)\nLeft / Right: back / forward 5 seconds\nShift+Left / Shift+Right: back / forward 30 seconds\n. or Ctrl+Right: next frame\nHome: back to the start\nUp / Down or mouse wheel: volume\nM: mute\nPage Up / Page Down: previous / next video in the folder\nCtrl+O: choose a video (or drop one on the player)\nAlt+I: save the frame on screen as PNG\nClick the time to show the time left",
+        "player_resume_at": "Ready · continues at {time} (Home: from the start)",
+        "player_osd_volume": "Volume {volume}%",
+        "player_osd_muted": "Muted",
+        "player_no_more_videos": "No more videos in this folder",
+        "player_not_a_video": "Not a video file",
+        "player_save_frame": "Save frame",
+        "player_png_files": "PNG images",
+        "player_frame_saved": "Saved {name}",
         
         # Queue Panel
         "btn_add_files": "Add files",

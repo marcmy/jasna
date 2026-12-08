@@ -75,6 +75,16 @@ JA = {
         "player_paused": "一時停止",
         "player_failed": "プレーヤーエラー：{message}",
         "player_stopping": "停止中…",
+        "player_shortcuts": "ショートカット",
+        "player_shortcuts_text": "スペース / 映像をクリック: 再生 / 一時停止\nダブルクリック、F、F11: 全画面 (Esc で戻る)\n← / →: 5 秒戻る / 進む\nShift+← / Shift+→: 30 秒戻る / 進む\n. / Ctrl+→: 次のフレーム\nHome: 先頭に戻る\n↑ / ↓、マウスホイール: 音量\nM: ミュート\nPage Up / Page Down: フォルダー内の前 / 次の動画\nCtrl+O: 動画を選択 (プレーヤーにドロップも可)\nAlt+I: 表示中のフレームを PNG で保存\n時間をクリック: 残り時間を表示",
+        "player_resume_at": "準備完了 · {time} から再開 (Home: 最初から)",
+        "player_osd_volume": "音量 {volume}%",
+        "player_osd_muted": "ミュート",
+        "player_no_more_videos": "このフォルダーに他の動画はありません",
+        "player_not_a_video": "動画ファイルではありません",
+        "player_save_frame": "フレームを保存",
+        "player_png_files": "PNG 画像",
+        "player_frame_saved": "{name} を保存しました",
 
         # Queue Panel
         "btn_add_files": "ファイル追加",

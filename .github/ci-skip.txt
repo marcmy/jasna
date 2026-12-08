@@ -1,0 +1,17 @@
+# Tests CI can't run, one pytest argument per line (--ignore=FILE or --deselect=NODE_ID).
+# Only for what the runners lack: an NVIDIA GPU, or the private jasna/protection submodule, which
+# is not cloned in CI. Never add a test that fails for another reason. Say why above each group.
+# Tests that need a CUDA build of PyTorch, Triton or TensorRT but no GPU go in
+# .github/ci-cuda-torch-tests.txt instead: the Linux (CUDA torch) job runs them.
+
+# Import jasna.protection (private submodule, not cloned in CI).
+--ignore=tests/test_ltx_storage_cleanup.py
+
+# Import parts of jasna.protection (private submodule, not cloned in CI).
+--deselect=tests/test_gui_ltx_models.py::test_start_downloads_only_the_fast_model_then_starts
+--deselect=tests/test_main.py::test_a_model_the_license_lacks_exits_1_with_its_message_and_no_traceback
+--deselect=tests/test_offline_activation_ui_cli.py::test_device_list_marks_this_pc_and_says_where_to_report_an_activation_error
+
+# Need an NVIDIA GPU: with a CUDA build of PyTorch and no GPU they stop at "Found no NVIDIA driver".
+--deselect=tests/test_main_validation.py::test_ltx_auto_split_runs_the_whole_video_with_fmp4_and_the_options_of_its_small_mosaics
+--deselect=tests/test_video_encoder_unit.py::test_encode_worker_failure_is_raised_when_the_output_closes

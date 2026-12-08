@@ -154,3 +154,42 @@ def test_ltx_worker_rejects_extra_launch_arguments(monkeypatch) -> None:
     monkeypatch.setattr(sys, "argv", ["jasna", "--ltx-worker", "untrusted"])
     with pytest.raises(SystemExit, match="Invalid LTX worker launch"):
         _run_entry()
+
+
+@pytest.mark.parametrize(
+    ("platform", "argv"),
+    [
+        ("linux", ["jasna", "--player", "/videos/clip.mp4"]),
+        ("win32", [r"C:\Program Files\Jasna\jasna-cli.exe", "--player", r"D:\clip.mp4"]),
+    ],
+)
+def test_player_flag_opens_only_the_video_player(monkeypatch, platform, argv):
+    monkeypatch.setattr(sys, "platform", platform, raising=False)
+    monkeypatch.setattr(sys, "argv", argv)
+    _clear_entry_modules()
+
+    with patch("jasna.gui.run_gui") as gui, patch("jasna.main.main") as cli, patch(
+        "jasna.gui.player_app.run_player"
+    ) as player:
+        import jasna.__main__  # noqa: F401
+
+    assert not gui.called and not cli.called
+    player.assert_called_once_with(Path(argv[2]))
+
+
+def test_player_video_argument_skips_options():
+    from jasna.gui.player_app import player_video_argument
+
+    assert player_video_argument(["--player"]) is None
+    assert player_video_argument(["--player", "a.mp4"]) == Path("a.mp4")
+    assert player_video_argument(["-v", "b.mp4"]) == Path("b.mp4")
+
+
+def test_cli_parser_takes_the_player_flag_with_or_without_a_video():
+    from jasna.cli_parser import build_parser
+
+    parser = build_parser()
+
+    assert parser.parse_args(["--player"]).player == ""
+    assert parser.parse_args(["--player", "clip.mp4"]).player == "clip.mp4"
+    assert parser.parse_args(["--input", "x.mp4"]).player is None
