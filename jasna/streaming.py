@@ -5,6 +5,8 @@ import ipaddress
 import json
 import logging
 import math
+import os
+import re
 import shutil
 import tempfile
 import threading
@@ -12,7 +14,7 @@ import time
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import partial
-from http.server import HTTPServer, SimpleHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from socketserver import ThreadingMixIn
 from urllib.parse import parse_qs, urlparse
@@ -182,7 +184,7 @@ def _generate_vod_playlist(timeline: SegmentTimeline, start_segment: int = 0) ->
     return "\n".join(lines), segment_count
 
 
-class _StreamRequestHandler(SimpleHTTPRequestHandler):
+class _StreamRequestHandler(BaseHTTPRequestHandler):
 
     def __init__(self, *args, server_state: HlsStreamingServer, **kwargs):
         self._state = server_state
@@ -267,15 +269,19 @@ class _StreamRequestHandler(SimpleHTTPRequestHandler):
             if epoch is not None and epoch != str(self._state.playback_epoch):
                 self.send_error(404)
                 return
-            seg_name = path.lstrip("/")
+            segment = re.fullmatch(r"/seg_([0-9]{5,10})\.ts", path)
+            if segment is None:
+                self.send_error(404)
+                return
+            seg_name = segment[0][1:]
+            seg_num = int(segment[1])
             seg_path = self._state.segments_dir / seg_name
-            seg_num = self._parse_segment_number(seg_name)
             if self._state.segment_is_ready(seg_path):
                 self._state.notify_segment_requested(seg_num)
                 self._serve_file(seg_path)
                 return
 
-            if seg_num is None or seg_num >= self._state.segment_count:
+            if seg_num >= self._state.segment_count:
                 self.send_error(404)
                 return
 
@@ -328,8 +334,8 @@ class _StreamRequestHandler(SimpleHTTPRequestHandler):
         if path == "/open":
             length = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(length)) if length > 0 else {}
-            video_path = str(body.get("path", "")).strip()
-            if not video_path or not Path(video_path).is_file():
+            video_path = self._state.resolve_stream_file(str(body.get("path", "")).strip())
+            if video_path is None:
                 self._send_json({"error": "File not found"}, status=400)
                 return
             try:
@@ -342,7 +348,7 @@ class _StreamRequestHandler(SimpleHTTPRequestHandler):
                 return
             same_video = (
                 self._state.is_loaded
-                and self._state.current_video_path == Path(video_path)
+                and self._state.current_video_path == video_path
             )
             if same_video:
                 if start > 0:
@@ -350,7 +356,7 @@ class _StreamRequestHandler(SimpleHTTPRequestHandler):
                     self._state.request_seek(target_seg, new_playback=True)
                 self._send_json({"status": "ready"})
             else:
-                self._state.select_video(Path(video_path), start)
+                self._state.select_video(video_path, start)
                 if self._state.wait_until_first_segment(timeout=30.0):
                     self._send_json({"status": "ready"})
                 else:
@@ -367,8 +373,7 @@ class _StreamRequestHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    @staticmethod
-    def _open_file_dialog() -> str | None:
+    def _open_file_dialog(self) -> str | None:
         try:
             import tkinter as tk
             from tkinter import filedialog
@@ -377,6 +382,7 @@ class _StreamRequestHandler(SimpleHTTPRequestHandler):
             root.attributes("-topmost", True)
             path = filedialog.askopenfilename(
                 title="Select Video",
+                initialdir=str(self._state.stream_root),
                 filetypes=[
                     ("Video files", "*.mp4 *.mkv *.avi *.mov *.wmv *.webm *.flv *.ts"),
                     ("All files", "*.*"),
@@ -404,13 +410,6 @@ class _StreamRequestHandler(SimpleHTTPRequestHandler):
         except (KeyError, IndexError, ValueError):
             return 0.0
 
-    @staticmethod
-    def _parse_segment_number(name: str) -> int | None:
-        try:
-            return int(name.replace("seg_", "").replace(".ts", ""))
-        except ValueError:
-            return None
-
     def log_message(self, format, *args):
         pass
 
@@ -421,7 +420,11 @@ class HlsStreamingServer:
         host: str,
         segment_duration: float = 4.0,
         port: int = 8765,
+        stream_root: Path | None = None,
     ):
+        self.stream_root = (stream_root if stream_root is not None else Path.cwd()).resolve(strict=True)
+        if not self.stream_root.is_dir():
+            raise ValueError("Streaming root must be a directory")
         self.segment_duration = float(segment_duration)
         self.host = host
         self.port = int(port)
@@ -528,6 +531,22 @@ class HlsStreamingServer:
 
     def mark_finished(self) -> None:
         self._finished = True
+
+    def resolve_stream_file(self, value: str) -> Path | None:
+        if not value:
+            return None
+        try:
+            candidate = Path(os.path.abspath(self.stream_root / value))
+            if not candidate.is_relative_to(self.stream_root):
+                return None
+            resolved = os.path.realpath(candidate, strict=True)
+            prefix = os.path.join(str(self.stream_root), "")
+            if not resolved.startswith(prefix):
+                return None
+            path = Path(resolved)
+            return path if path.is_file() else None
+        except (OSError, ValueError):
+            return None
 
     def segment_is_ready(self, segment_path: Path) -> bool:
         if not segment_path.is_file():

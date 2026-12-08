@@ -710,11 +710,12 @@ def _http(
 
 
 @pytest.fixture
-def serve():
+def serve(tmp_path):
     """Start an HLS server on a free port: ``serve(video=..., metadata=..., **server_options)`` -> (server, port)."""
     started = []
 
     def start(*, video: Path | None = None, metadata=None, host: str = "127.0.0.1", **server_options):
+        server_options.setdefault("stream_root", tmp_path)
         server = HlsStreamingServer(host=host, port=0, **server_options)
         if video is not None:
             server.select_video(video, 0.0)
@@ -822,6 +823,20 @@ def test_commands_need_a_json_request(serve, video_file, path, content_type, sta
     body = {"path": str(video_file)} if content_type else None
 
     assert _http(port, path, "POST", body, content_type)[0] == status
+
+
+def test_browser_only_opens_files_under_the_stream_root(serve, tmp_path):
+    media = tmp_path / "media"
+    media.mkdir()
+    video = media / "video.mp4"
+    video.touch()
+    private = tmp_path / "private.mp4"
+    private.touch()
+    _, port = serve(video=video, metadata=_metadata(), stream_root=media)
+
+    assert _http(port, "/open", "POST", {"path": video.name})[0] == 200
+    assert _http(port, "/open", "POST", {"path": str(private)})[0] == 400
+    assert _http(port, "/open", "POST", {"path": "../private.mp4"})[0] == 400
 
 
 @pytest.mark.parametrize(
