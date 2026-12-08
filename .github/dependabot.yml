@@ -1,0 +1,19 @@
+version: 2
+updates:
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    # Security updates only: this fork follows upstream for routine version bumps.
+    open-pull-requests-limit: 0
+    # The GPU stack is pinned to exact CUDA/ROCm builds that must move together
+    # (torch-tensorrt needs a matching torch and TensorRT, torchvision a matching torch).
+    # Dependabot rewrites these pins without their +cu/+rocm build tags, which breaks installs,
+    # so they are updated by hand. Their alerts still show under Security.
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "torchvision"
+      - dependency-name: "torch-tensorrt"
+      - dependency-name: "tensorrt"
+      - dependency-name: "triton-windows"
+      - dependency-name: "python_vali"
