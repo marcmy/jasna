@@ -202,6 +202,7 @@ CLI_HELP: dict[str, str] = {
         '127.0.0.1 allows only this PC (default: %(default)s)'
     ),
     "stream_port": 'HTTP port for HLS streaming server (default: %(default)s)',
+    "stream_root": "Directory of videos the browser may open (default: input video's folder or working directory)",
     "stream_segment_duration": 'HLS segment duration in seconds (default: %(default)s)',
     "no_browser": 'Do not open a browser window when starting streaming mode.',
     "player": (

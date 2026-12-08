@@ -63,14 +63,14 @@ def configure_rocm_devices() -> None:
 
     if windows:
         architectures = result.stdout.splitlines()
-        if not architectures or any(not re.fullmatch(r"gfx[0-9a-f]+(?::[^\s]+)*", arch) for arch in architectures):
+        if not architectures or any(not re.fullmatch(r"gfx[0-9a-f]+(?::\S+)?", arch) for arch in architectures):
             log.warning("Could not read AMD GPU architectures: %r", result.stdout)
             return
         devices = [(arch, str(i)) for i, arch in enumerate(architectures)]
         # offload-arch stops with an error at the first adapter it can't read; the ones it listed work.
         device_count = len(devices) + (result.returncode != 0)
     else:
-        name = r"^[ \t]*Name:[ \t]+(gfx[0-9a-f]+(?::[^\s]+)*)[ \t]*$"
+        name = r"^[ \t]*Name:[ \t]+(gfx[0-9a-f]+(?::\S+)?)[ \t]*$"
         architectures = re.findall(name, result.stdout, re.MULTILINE)
         agents = re.findall(name + r"\n[ \t]*Uuid:[ \t]+(GPU-\S+)[ \t]*$", result.stdout, re.MULTILINE)
         if not agents or len(agents) != len(architectures):

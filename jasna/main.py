@@ -351,6 +351,7 @@ def _run_streaming(args: argparse.Namespace, make_pipeline, input_video: Path | 
         segment_duration=float(args.stream_segment_duration),
         host=str(args.stream_host),
         port=int(args.stream_port),
+        stream_root=Path(args.stream_root) if args.stream_root else (input_video.resolve().parent if input_video else None),
     )
     print(f"HLS stream: {hls_server.start()}")
     print(f"Browser:    {hls_server.page_url}")
