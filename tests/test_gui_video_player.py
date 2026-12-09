@@ -235,6 +235,20 @@ def test_choose_video_stops_playback_before_opening_picker(player, monkeypatch) 
     assert dialog._worker is None
 
 
+def test_choosing_a_video_starts_playing_it(player, monkeypatch) -> None:
+    dialog, _closed = player()
+    monkeypatch.setattr(
+        video_player_module.filedialog, "askopenfilename", lambda **_kwargs: "/videos/clip.mp4"
+    )
+
+    dialog._choose_btn.invoke()
+    _run_posted_work(dialog)
+
+    assert dialog._worker is not None
+    assert dialog._worker.positions == [0.0]
+    dialog.request_close()
+
+
 def test_closing_while_playing_stops_the_worker_first(player) -> None:
     dialog, worker, closed = _playing_dialog(player)
 

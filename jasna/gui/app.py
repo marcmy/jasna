@@ -547,6 +547,7 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 self,
                 self._settings_panel.get_settings(),
                 initial_path=path,
+                autoplay=path is not None,
                 on_closed=self._video_player_closed,
             )
         except Exception:
