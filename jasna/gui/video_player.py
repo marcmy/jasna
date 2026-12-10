@@ -506,7 +506,7 @@ class VideoPlayerDialog(ctk.CTkToplevel):
         )
         if not selected:
             return
-        self._load_path(Path(selected))
+        self._load_path(Path(selected), autoplay=True)
 
     def _open_path(self, path: Path, *, autoplay: bool) -> None:
         """Open another video, stopping the current one first."""
