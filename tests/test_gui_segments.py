@@ -43,14 +43,14 @@ def test_begin_processing_atomically_freezes_segments() -> None:
     assert job.begin_processing(0.0) is None
 
 
-def _run_one_job(job: JobItem, settings: AppSettings, presets: dict[str, AppSettings] | None = None, **callbacks):
+def _run_one_job(job: JobItem, settings: AppSettings, presets: dict[str, AppSettings] | None = None, *,
+                 encoder_failure: str | None = None, **callbacks):
     """Run ``job`` through a real processor queue and return the pipeline call it made."""
     presets = presets or {}
     processor = gui_processor(**callbacks)
-    # The job's config is resolved before the pipeline runs: assume a working GPU encoder and
-    # installed detection weights, so only the queue's own choices are tested.
+    # Resolve the job configuration without installed detection weights or a real GPU encoder.
     with (
-        patch("jasna.media.video_encoder.gpu_encoder_failure", return_value=None),
+        patch("jasna.media.video_encoder.gpu_encoder_failure", return_value=encoder_failure),
         patch("jasna.mosaic.detection_registry.require_detection_model_weights", side_effect=lambda name: Path(f"{name}.onnx")),
         patch.object(processor, "_run_pipeline") as run_pipeline,
     ):
@@ -75,11 +75,8 @@ def test_a_video_job_warns_once_that_it_encodes_on_the_cpu(tmp_path, caplog) -> 
     source = tmp_path / "video.mp4"
     source.touch()
 
-    with (
-        caplog.at_level("WARNING", logger="jasna.media.video_encoder"),
-        patch("jasna.media.video_encoder.gpu_encoder_failure", return_value="hevc_nvenc: no device"),
-    ):
-        _run_one_job(JobItem(source), AppSettings())
+    with caplog.at_level("WARNING", logger="jasna.media.video_encoder"):
+        _run_one_job(JobItem(source), AppSettings(), encoder_failure="hevc_nvenc: no device")
 
     warnings = [record.getMessage() for record in caplog.records if record.name == "jasna.media.video_encoder"]
     assert len(warnings) == 1

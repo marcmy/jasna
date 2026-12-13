@@ -206,11 +206,9 @@ def test_invalid_arguments_are_a_usage_error(tmp_path, capsys, args, missing, er
     assert re.search(error, capsys.readouterr().err)
 
 
-def test_an_option_the_gpu_cannot_run_is_a_usage_error(tmp_path, capsys):
-    from jasna.accelerator import AcceleratorVendor
-
+def test_an_option_the_gpu_cannot_run_is_a_usage_error(tmp_path, capsys, amd_gpu):
+    amd_gpu()
     with (
-        patch("jasna.accelerator.vendor_for_device", return_value=AcceleratorVendor.AMD),
         patch("jasna.main.check_amd_amf_runtime", return_value=(True, "AMF 1.5.0")),
         pytest.raises(SystemExit) as exit_info,
     ):

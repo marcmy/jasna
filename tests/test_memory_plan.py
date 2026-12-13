@@ -68,14 +68,14 @@ def _segment_decisions(total: int) -> list[int | bool]:
 
 
 @pytest.mark.parametrize(("card_gib", "checks"), [
-    (6, ["memory check decode budget: granted=2304MiB taken=3072MiB pass=compose -> over"]),
+    (6, ["memory check decode budget: granted=1792MiB taken=2304MiB pass=compose -> over"]),
     (8, []), (12, []), (16, []), (24, []),
 ])
 def test_a_segment_decode_budget_over_what_the_card_has_free_is_flagged(memory_records, card_gib, checks):
-    """The card is read with the desktop's share of it held, as segments count it; the 6 GB tier's fixed budget is
-    more than the decode has beside the decoder's weights."""
+    """The fixed budget can exceed the 6 GB card's free VRAM when the desktop uses more than its allowance."""
     total = card_gib * GIB - 256 * MIB
-    plan = _plan(GpuReading(total=total, view=total - 5 * GIB // 2), encoder_bytes=None)
+    desktop = 3 * GIB if card_gib == 6 else 5 * GIB // 2
+    plan = _plan(GpuReading(total=total, view=total - desktop), encoder_bytes=None)
     plain = _segment_decisions(total)
 
     with memory_plan_followed(plan.check):
@@ -87,7 +87,7 @@ def test_a_segment_decode_budget_over_what_the_card_has_free_is_flagged(memory_r
 
 def test_a_plan_checks_only_the_decisions_taken_while_its_job_runs(memory_records):
     total = 6 * GIB - 256 * MIB
-    plan = _plan(GpuReading(total=total, view=total - 5 * GIB // 2), encoder_bytes=None)
+    plan = _plan(GpuReading(total=total, view=total - 3 * GIB), encoder_bytes=None)
     with memory_plan_followed(plan.check):
         _segment_decisions(total)
 
