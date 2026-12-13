@@ -5,10 +5,11 @@ from __future__ import annotations
 import pytest
 import torch
 
+from conftest import requires_gpu
 from jasna.ltx.windows import LATENT_FRAMES, WINDOW_HOP, shared_latents, window_hop
 from jasna.ltx.sampler import _euler, denoise_windows, fuse_overlaps
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+pytestmark = requires_gpu
 
 SIGMAS = torch.tensor([1.0, 0.99375, 0.9875, 0.975, 0.909375, 0.725, 0.421875, 0.0], dtype=torch.float32)
 
@@ -44,24 +45,49 @@ def _windows(count: int) -> list[torch.Tensor]:
 def _fake_denoise(peaks: list[int]):
     def denoise(inputs, step):
         peaks.append(torch.cuda.memory_allocated())
-        half = inputs[0].shape[1] // 2
-        return [(x[:, :half].float() * 0.7 + x[:, half:].float() * 0.2 + 0.01 * step).bfloat16() for x in inputs]
+        halves = [x.shape[1] // 2 for x in inputs]
+        return [(x[:, :h].float() * 0.7 + x[:, h:].float() * 0.2 + 0.01 * step).bfloat16() for x, h in zip(inputs, halves)]
 
     return denoise
 
 
-def _denoise_windows(references, group, peaks, window_hop):
+def _denoise_windows(references, group, peaks, window_hop, chain_starts=(0,), seeds=None):
     return denoise_windows(
         references,
-        list(range(len(references))),
+        list(range(len(references))) if seeds is None else seeds,
         SIGMAS,
         window_hop=window_hop,
         steps=len(SIGMAS) - 1,
-        group=group,
+        groups=[range(start, min(start + group, len(references))) for start in range(0, len(references), group)],
         denoise=_fake_denoise(peaks),
         advance=lambda _n: None,
         device=torch.device("cuda"),
+        chain_starts=chain_starts,
     )
+
+
+def _window(frames: int, seed: int) -> torch.Tensor:
+    generator = torch.Generator().manual_seed(seed)
+    return torch.randn(1, 128, frames, 4, 4, generator=generator).bfloat16()
+
+
+def test_tracks_denoised_together_give_the_same_bits_as_each_on_its_own():
+    """Two tracks in one call: a 3-window one whose last window is short, then a lone short window."""
+    hop = window_hop(17)
+    long_track = [_window(LATENT_FRAMES, 1), _window(LATENT_FRAMES, 2), _window(4, 3)]
+    lone = [_window(2, 4)]
+    expected = _denoise_windows(long_track, 1, [], hop, seeds=[5, 5, 5]) + _denoise_windows(lone, 1, [], hop, seeds=[5])
+    out = _denoise_windows(long_track + lone, 3, [], hop, chain_starts={0, 3}, seeds=[5] * 4)
+    assert [latent.shape[2] for latent in out] == [LATENT_FRAMES, LATENT_FRAMES, 4, 2]
+    assert all(torch.equal(a, b) for a, b in zip(out, expected))
+
+
+def test_a_short_last_window_shares_its_overlap_with_the_window_before_it():
+    hop = window_hop(17)
+    full, short = _denoise_windows([_window(LATENT_FRAMES, 1), _window(4, 2)], 2, [], hop)
+    assert torch.equal(full[:, :, 14:16], short[:, :, 1:3])
+    apart = _denoise_windows([_window(LATENT_FRAMES, 1), _window(4, 2)], 2, [], hop, chain_starts={0, 1})
+    assert not torch.equal(apart[0][:, :, 14:16], apart[1][:, :, 1:3])
 
 
 @pytest.mark.parametrize("window_hop", [WINDOW_HOP, window_hop(17)])
@@ -81,3 +107,31 @@ def test_denoise_windows_keeps_only_the_group_being_denoised_on_the_gpu():
         _denoise_windows(_windows(count), 2, peaks[count], WINDOW_HOP)
     window_bytes = 2 * 128 * LATENT_FRAMES * 4 * 4 * 2
     assert max(peaks[64]) - max(peaks[4]) < window_bytes
+
+
+@pytest.mark.parametrize("pinned_chunks", [0, 1])
+def test_page_locked_host_refusal_keeps_mixed_length_overlap_results(monkeypatch, caplog, pinned_chunks):
+    from jasna.gpu_memory import start_memory_log
+
+    references = [_window(LATENT_FRAMES, 1), _window(4, 2), _window(2, 3)]
+    hop = window_hop(17)
+    expected = _denoise_windows(references, 2, [], hop, chain_starts={0, 2})
+    empty = torch.empty
+    attempts = 0
+
+    def refuse_pinned(*args, **kwargs):
+        nonlocal attempts
+        if kwargs.get("pin_memory"):
+            attempts += 1
+            if attempts > pinned_chunks:
+                raise torch.OutOfMemoryError("cannot pin host memory")
+        return empty(*args, **kwargs)
+
+    start_memory_log()
+    monkeypatch.setattr(torch, "empty", refuse_pinned)
+    with caplog.at_level("INFO", logger="jasna.gpu_memory"):
+        actual = _denoise_windows(references, 2, [], hop, chain_starts={0, 2})
+    assert all(torch.equal(a, b) for a, b in zip(actual, expected, strict=True))
+    assert attempts == pinned_chunks + 1
+    assert "memory decision denoise host" in caplog.text and "pageable" in caplog.text
+    assert any(f"refused={kib}KiB" in caplog.text for kib in (16, 32, 128))

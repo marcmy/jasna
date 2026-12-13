@@ -9,7 +9,8 @@ from dataclasses import dataclass, field, fields, asdict
 from enum import Enum
 from pathlib import Path
 
-from jasna.user_settings import read_settings, update_settings
+from jasna.ltx.model_files import MODELS_WITH_PREVIOUS_RELEASE
+from jasna.user_settings import read_settings, setting, update_settings
 from jasna.segments import SegmentRange
 from jasna.session_config import (
     DEFAULT_DEINTERLACE,
@@ -160,6 +161,13 @@ class JobItem:
             self.vr_projection = str(vr_projection)
             return True
 
+    def set_found_segments(self, segments: tuple[SegmentRange, ...]) -> None:
+        """Keep the ranges a scan found for the running job, so a later run restores the same ones."""
+        with self._state_lock:
+            if self.status is not JobStatus.PROCESSING:
+                raise RuntimeError(f"{self.filename} is not processing")
+            self.segments = tuple(segments)
+
     def try_set_preset(self, preset: str | None) -> bool:
         """Pin the job to ``preset`` (None: follow the settings panel); a running job keeps its own."""
         with self._state_lock:
@@ -190,6 +198,7 @@ class JobItem:
 class AppSettings:
     # Restoration model
     restoration_model: str = "basicvsrpp"  # basicvsrpp, ltx, none
+    auto_segments: bool = False
     ltx_model: str = LTX_DEFAULT_MODEL  # distilled1, distilled2, distilled4, distilled, undistilled
     ltx_seed: int = LTX_DEFAULT_SEED
     ltx_fast: bool = False
@@ -197,7 +206,7 @@ class AppSettings:
     ltx_large_canvas: bool = False
     ltx_overlap: int = LTX_DEFAULT_OVERLAP
     ltx_trial: bool = False
-    ltx_auto_split: bool = False
+    ltx_auto_split: bool = True
     ltx_auto_split_percent: int = LTX_AUTO_DEFAULT_PERCENT
     ltx_vae_encoder: str = "auto"  # auto, full, half, max
     ltx_vae_decoder: str = "auto"  # auto, full, half, max
@@ -258,6 +267,7 @@ class AppSettings:
     video_encoder: str = "gpu"  # gpu, cpu
     encoder_cq: int | None = None
     encoder_custom_args: str = ""
+    split_encode: bool = False
     sharpen_strength: float = 0.0
     lut_path: str = ""
     retarget_high_fps: str = DEFAULT_RETARGET_HIGH_FPS  # auto, on, off
@@ -334,6 +344,9 @@ def _migrate_preset_dict(preset_dict: dict) -> dict:
         migrated["retarget_high_fps"] = "on" if migrated["retarget_high_fps"] else DEFAULT_RETARGET_HIGH_FPS
     if preset_dict.get("ltx_less_overlap") is False and "ltx_overlap" not in migrated:
         migrated["ltx_overlap"] = _OLD_FULL_LTX_OVERLAP
+    if migrated.get("ltx_model", LTX_DEFAULT_MODEL) not in MODELS_WITH_PREVIOUS_RELEASE:
+        # The old "previous models" switch did nothing for these models; the model menu shows it off.
+        migrated.pop("ltx_previous_models", None)
     return migrated
 
 
@@ -367,14 +380,14 @@ class PresetManager:
     def _load(self):
         """Load user presets from settings.json."""
         data = read_settings()
-        self._last_selected = data.get("last_selected", "Default")
-        self._last_output_folder = data.get("last_output_folder", "")
-        self._last_output_pattern = data.get("last_output_pattern", DEFAULT_OUTPUT_PATTERN)
-        self._system_check_passed_version = data.get("system_check_passed_version", "")
+        self._last_selected = setting(data, "last_selected", "Default")
+        self._last_output_folder = setting(data, "last_output_folder", "")
+        self._last_output_pattern = setting(data, "last_output_pattern", DEFAULT_OUTPUT_PATTERN)
+        self._system_check_passed_version = setting(data, "system_check_passed_version", "")
         view = data.get("settings_view")
         self._settings_view = view if view in ("advanced", "expert") else "simple"
 
-        for name, preset_dict in data.get("user_presets", {}).items():
+        for name, preset_dict in setting(data, "user_presets", {}).items():
             try:
                 self._user_presets[name] = AppSettings(**_migrate_preset_dict(preset_dict))
             except (TypeError, ValueError) as e:

@@ -6,7 +6,7 @@ import pytest
 
 from jasna import license_status, update_check, updater
 from jasna.gui.components import CloseWhileProcessingDialog, OptionsDialog
-from jasna.gui.locales import t
+from jasna.locales import TRANSLATIONS, t
 from jasna.gui.update_dialog import UpdateDialog, update_offer
 from jasna.gui.tray import TraySupport
 from jasna.updater import UpdateError
@@ -156,6 +156,25 @@ def test_an_update_helper_that_cannot_start_still_closes_jasna(
     assert "Could not start the update" in caplog.text
 
 
+def test_the_next_start_says_the_update_was_not_installed_and_offers_its_release_page(
+    make_jasna_app, settle_activation, monkeypatch, tmp_path
+):
+    folder = updater.updates_dir() / "99.0.0"
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(updater, "install_dir", lambda: tmp_path / "install")
+    monkeypatch.setattr(updater, "start_outliving_jasna", lambda command: None)  # it never runs
+    updater.start_update_helper(folder, relaunch=True)
+    asked, opened = [], []
+    monkeypatch.setattr(messagebox, "askyesno", lambda title, message, **_kwargs: asked.append(message) or True)
+    monkeypatch.setattr(webbrowser, "open", opened.append)
+
+    app = make_jasna_app()
+    settle_activation(app)
+
+    assert asked == [f"{t('update_not_installed', version='99.0.0')}\n\n{t('update_open_release_page')}"]
+    assert opened == [update_check.release_page_url("99.0.0")]
+
+
 def test_a_close_kept_open_installs_the_update_on_the_next_close(
     make_jasna_app, settle_activation, monkeypatch, tmp_path
 ):
@@ -233,7 +252,7 @@ def test_turning_the_check_off_hides_the_chip_and_on_shows_it_again(make_jasna_a
     monkeypatch.setattr(update_check, "fetch_latest_release", lambda: "99.0.0")
     app = make_jasna_app()
     settle_activation(app)
-    dialog = OptionsDialog(app, TRAY, app._on_update_check_changed, ())
+    dialog = OptionsDialog(app, TRAY, app._on_update_check_changed, (), None)
 
     dialog.switches["check_for_updates"]._toggle()
     settle_activation(app)
@@ -249,20 +268,20 @@ def test_turning_the_check_off_hides_the_chip_and_on_shows_it_again(make_jasna_a
 
 def test_the_options_dialog_has_the_update_check_on_by_default(tk_root, user_config_dir):
     changes = []
-    dialog = OptionsDialog(tk_root, TRAY, changes.append, ())
+    dialog = OptionsDialog(tk_root, TRAY, changes.append, (), None)
 
     assert dialog.switches["check_for_updates"].get() == 1
     dialog.switches["check_for_updates"]._toggle()
     dialog.destroy()
 
     assert changes == [False]
-    reopened = OptionsDialog(tk_root, TRAY, changes.append, ())
+    reopened = OptionsDialog(tk_root, TRAY, changes.append, (), None)
     assert reopened.switches["check_for_updates"].get() == 0
     reopened.destroy()
 
 
 @pytest.mark.parametrize("license_info", [(False, None), (True, "online")])
-@pytest.mark.parametrize("lang", ["en", "zh", "ja", "ko", "th"])
+@pytest.mark.parametrize("lang", sorted(TRANSLATIONS))
 def test_the_whole_header_fits_the_default_window_with_a_new_release_shown(
     lang, license_info, gui_language, make_jasna_app, settle_activation, show_window, monkeypatch
 ):

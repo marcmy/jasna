@@ -9,8 +9,10 @@ from pathlib import Path
 
 import av
 
+from jasna.media.audio_utils import AAC_REENCODE_BIT_RATE
 from jasna.media.container_utils import (
     CREATION_TIME,
+    EditLeadIn,
     log_stream_plan,
     source_stream_plan,
     with_output_creation_time,
@@ -71,6 +73,7 @@ class SourceStreamCopier:
         self._last_dts: dict[int, tuple[int, Fraction]] = {}
         self._warned_dts: set[int] = set()
         self._next_audio_pts: dict[int, int] = {}
+        self._audio_edit_lead_ins: dict[int, EditLeadIn] = {}
         self._damaged_audio_packets: Counter[int] = Counter()
         if self._smart_fragment:
             return
@@ -102,7 +105,7 @@ class SourceStreamCopier:
                     action.codec, rate=in_stream.codec_context.sample_rate
                 )
                 out_stream.codec_context.layout = audio_layout
-                out_stream.bit_rate = 256_000
+                out_stream.bit_rate = AAC_REENCODE_BIT_RATE
                 processor = av.AudioResampler(
                     format="fltp",
                     layout=audio_layout,
@@ -130,6 +133,8 @@ class SourceStreamCopier:
                     else None
                 )
                 kind = "copy"
+                if in_stream.type == "audio":
+                    self._audio_edit_lead_ins[in_stream.index] = EditLeadIn()
 
             out_stream.metadata.update(with_output_creation_time(in_stream.metadata, creation_time))
             out_stream.disposition = in_stream.disposition
@@ -144,6 +149,9 @@ class SourceStreamCopier:
     def _produce_packets(self, in_packet) -> list:
         kind, out_stream, processor = self._pipes[in_packet.stream.index]
         if kind == "copy":
+            lead_in = self._audio_edit_lead_ins.get(in_packet.stream.index)
+            if lead_in is not None and lead_in.is_later(in_packet):
+                return []
             return self._copy_packets(in_packet, out_stream, processor)
         if kind == "subtitle_transcode":
             if in_packet.size == 0:

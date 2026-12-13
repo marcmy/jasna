@@ -4,6 +4,7 @@ import logging
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from fractions import Fraction
 from io import BytesIO
 from typing import Literal
 
@@ -15,8 +16,17 @@ from jasna.media.audio_utils import needs_audio_reencode
 logger = logging.getLogger(__name__)
 
 _MOV_FORMATS = frozenset({"mov", "mp4", "m4a", "3gp", "3g2", "mj2"})
-MOV_SUFFIXES = frozenset({".mp4", ".mov"})
+OUTPUT_MUXERS = {".mp4": "mp4", ".mkv": "matroska", ".mov": "mov"}
+"""The video file types Jasna writes, by suffix, and the FFmpeg muxer of each."""
+MOV_SUFFIXES = frozenset(suffix for suffix, muxer in OUTPUT_MUXERS.items() if muxer in _MOV_FORMATS)
 CREATION_TIME = "creation_time"
+
+
+def video_start_delay(container: av.container.InputContainer, video: av.VideoStream) -> float:
+    """Seconds from the start of ``container`` (its earliest stream) to the start of ``video``."""
+    if video.start_time is None or container.start_time is None:
+        return 0.0
+    return float(video.start_time * video.time_base - Fraction(container.start_time, av.time_base))
 
 
 @dataclass(frozen=True)
@@ -170,6 +180,30 @@ def subtitle_transcode_codec(
     else:
         return None
     return candidate if candidate in supported_codecs else None
+
+
+class EditLeadIn:
+    """Spots the lead-in FFmpeg's MOV reader hands out before every edit of a track but the first:
+    up to a second of audio to prime the decoder, marked discard and stamped back over the edit
+    before. A copy hides only the lead-in before the track's first kept packet (behind the output's
+    start offset); a later one would be heard again (#982). Takes one stream's packets or index
+    entries in order."""
+
+    def __init__(self) -> None:
+        self._started = False
+
+    def is_later(self, packet: av.Packet | av.index.IndexEntry) -> bool:
+        if not packet.is_discard:
+            self._started = True
+            return False
+        return self._started
+
+
+def has_later_edit_lead_in(stream: av.stream.Stream) -> bool:
+    """Whether a copy of ``stream`` would carry a later edit's lead-in. Reads only the index the
+    demuxer built when it opened the file."""
+    lead_in = EditLeadIn()
+    return any(lead_in.is_later(entry) for entry in stream.index_entries)
 
 
 def demux_video(container, stream):

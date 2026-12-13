@@ -8,7 +8,7 @@ from jasna.gui.job_history import load_history
 from jasna.gui.models import DEFAULT_OUTPUT_PATTERN, AppSettings, JobItem, JobStatus
 from jasna.accelerator import AcceleratorVendor
 from jasna.gui.processor import ProgressUpdate
-from factories import gui_processor, job_queue, video_metadata
+from factories import gpu_reading, gui_processor, job_queue, video_metadata
 
 pytestmark = pytest.mark.usefixtures("no_gpu_cleanup", "user_config_dir")
 
@@ -55,6 +55,24 @@ def test_completed_job_stays_completed(tmp_path, fake_job_pipelines):
     assert job.status is JobStatus.COMPLETED
     assert job.output_path == tmp_path / "clip_restored.mp4"
     assert updates[-1].status is JobStatus.COMPLETED
+
+
+@pytest.mark.parametrize(("next_preset", "keeps"), [(None, True), ("Other", False)], ids=["same-ltx", "other-model"])
+def test_an_ltx_job_keeps_its_worker_only_for_a_next_queued_video_of_the_same_ltx_session(
+    tmp_path, fake_job_pipelines, next_preset, keeps
+):
+    asked = []
+    fake_job_pipelines.restore = lambda pipeline: asked.append(pipeline.keeps_ltx_worker())
+    jobs = [JobItem(path=tmp_path / "a.mp4"), JobItem(path=tmp_path / "b.mp4", preset=next_preset)]
+    processor = gui_processor()
+    processor.start(
+        job_queue(jobs), replace(AppSettings(), restoration_model="ltx"), str(tmp_path), "{original}_restored.mp4",
+        presets={"Other": AppSettings()},
+    )
+    processor.join()
+
+    assert [job.status for job in jobs] == [JobStatus.COMPLETED, JobStatus.COMPLETED]
+    assert asked == [keeps, False]
 
 
 def test_failing_job_still_marked_error(tmp_path, fake_job_pipelines):
@@ -148,6 +166,7 @@ def test_saved_progress_wins_over_file_conflict(tmp_path, monkeypatch, file_conf
         "jasna.pipeline.require_encodable_size": lambda *_a: None,
         "jasna.pipeline.device_used_bytes": lambda _device: 0,
         "jasna.pipeline.device_free_bytes": lambda _device: 0,
+        "jasna.ltx_job.read_gpu_memory": lambda _device: gpu_reading(0),
     }.items():
         module, name = target.rsplit(".", 1)
         monkeypatch.setattr(importlib.import_module(module), name, value)
@@ -165,7 +184,6 @@ def test_saved_progress_wins_over_file_conflict(tmp_path, monkeypatch, file_conf
 
     monkeypatch.setattr(Pipeline, "_run_smart", restore)
     monkeypatch.setattr(Pipeline, "_run_ltx", restore)
-    monkeypatch.setattr(Pipeline, "validate_metadata", lambda *_a: None)
     monkeypatch.setattr(Pipeline, "configure_vr", lambda *_a: None)
 
     monkeypatch.setattr(
@@ -199,7 +217,7 @@ def test_saved_progress_wins_over_file_conflict(tmp_path, monkeypatch, file_conf
 
 def test_control_bar_shows_pause_for_ltx_and_uses_pause_confirmation(tk_root, monkeypatch):
     from jasna.gui.control_bar import ControlBar
-    from jasna.gui.locales import t
+    from jasna.locales import t
 
     asked: list[tuple[str, str]] = []
     stopped: list[bool] = []
@@ -228,12 +246,14 @@ def test_control_bar_shows_pause_for_ltx_and_uses_pause_confirmation(tk_root, mo
         ("photo.png", "ltx", (), False),
     ],
 )
-def test_ltx_and_segment_video_jobs_pause_instead_of_stopping(name, model, segments, resumable):
+@pytest.mark.parametrize("auto_segments", [False, True])
+def test_ltx_and_segment_video_jobs_pause_instead_of_stopping(name, model, segments, resumable, auto_segments):
     from jasna.gui.validation import job_is_resumable
     from jasna.segments import SegmentRange
 
     job = JobItem(path=Path(name), segments=tuple(SegmentRange(*times) for times in segments))
-    assert job_is_resumable(job, AppSettings(restoration_model=model)) is resumable
+    settings = AppSettings(restoration_model=model, auto_segments=auto_segments)
+    assert job_is_resumable(job, settings) is (resumable or (auto_segments and name.endswith(".mp4")))
 
 
 @pytest.mark.parametrize("cancel_before_show", [False, True])
@@ -283,7 +303,7 @@ def test_only_a_finished_queue_is_reported_as_completed(jasna_app, tmp_path, que
 
 @pytest.mark.parametrize("ending", [JobStatus.SKIPPED, JobStatus.ERROR])
 def test_a_queue_ending_with_a_job_without_output_is_not_reported_as_done(jasna_app, tmp_path, ending):
-    from jasna.gui.locales import t
+    from jasna.locales import t
 
     [job] = _queued_jobs(jasna_app, tmp_path, "clip.mov")
     _run_job_in_app(jasna_app, job, ending)
@@ -321,7 +341,7 @@ def test_changing_the_queue_keeps_the_running_jobs_progress(jasna_app, tmp_path)
 
 
 def test_a_failed_license_check_fails_that_job_and_stops_the_queue(tmp_path, fake_job_pipelines, caplog):
-    from jasna.gui.locales import t
+    from jasna.locales import t
     from jasna.license_api import LicenseCheckStopped
 
     class ConnectionLost(LicenseCheckStopped):
@@ -346,6 +366,30 @@ def test_a_failed_license_check_fails_that_job_and_stops_the_queue(tmp_path, fak
     assert [(record.levelname, record.getMessage()) for record in caplog.records if record.name == "jasna.gui.processor"] == [
         ("WARNING", "Failed to process clip.mp4: lost the connection")
     ]
+
+
+def test_a_jasna_file_an_antivirus_blocked_is_named_with_what_to_do(tmp_path, fake_job_pipelines):
+    from jasna.locales import t
+    from jasna.license_api import InstalledFileBlocked
+
+    class BlockedFile(InstalledFileBlocked):
+        path = "C:\\Jasna\\triton\\runtime\\tcc\\libtcc.dll"
+
+    def restore(_pipeline):
+        raise BlockedFile()
+
+    fake_job_pipelines.restore = restore
+    job = JobItem(path=tmp_path / "clip.mp4")
+    updates: list[ProgressUpdate] = []
+    logs: list[tuple[str, str]] = []
+    processor = gui_processor(on_progress=updates.append, on_log=lambda level, message: logs.append((level, message)))
+
+    _run_queue(processor, [job], tmp_path, AppSettings())
+
+    hint = t("ltx_file_blocked", path=BlockedFile.path)
+    assert BlockedFile.path in hint
+    assert job.status is JobStatus.ERROR and updates[-1].message == hint
+    assert ("WARNING", f"clip.mp4: {hint}") in logs
 
 
 def test_a_range_job_that_reencodes_the_whole_video_offers_stop_not_pause(tmp_path, fake_job_pipelines, monkeypatch):

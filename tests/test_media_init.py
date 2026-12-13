@@ -13,13 +13,18 @@ from jasna.media.encoder_settings import (
     validate_encoder_settings,
 )
 from jasna.media.probe import (
+    constant_frame_ticks,
     is_stream_10bit,
     get_video_meta_data,
     parse_sample_aspect_ratio,
     parse_video_bitrate,
     resolve_video_start_pts,
 )
-from factories import write_transport_stream_with_empty_end
+from factories import (
+    write_stacked_timestamp_source,
+    write_transport_stream_with_empty_end,
+    write_variable_frame_rate_source,
+)
 
 
 @pytest.mark.parametrize(
@@ -112,6 +117,8 @@ def test_every_supported_key_and_the_common_settings_are_accepted(codec):
         ({"spatial-aq": 1}, "av1"),
         ({"tile-rows": 2, "tile-columns": 2}, "av1"),
         ({"coder": "cabac"}, "h264"),
+        ({"split_encode_mode": 3}, "hevc"),
+        ({"split_encode_mode": "forced"}, "av1"),
         ({}, "hevc"),
     ],
 )
@@ -128,6 +135,7 @@ def test_codec_specific_settings_are_accepted_for_their_codec(settings, codec):
         ({"tile-rows": 2}, "hevc", "for codec hevc"),
         ({"coder": "cabac"}, "hevc", "for codec hevc"),
         ({"tier": "high"}, "h264", r"for codec h264.*tier.*Supported for h264"),
+        ({"split_encode_mode": 2}, "h264", "for codec h264: split_encode_mode"),
         ({"spatial_aq": 1, "spatial-aq": 1}, "hevc", "Conflicting encoder settings.*spatial"),
         ({}, "vp9", "Unsupported codec: vp9"),
     ],
@@ -135,6 +143,12 @@ def test_codec_specific_settings_are_accepted_for_their_codec(settings, codec):
 def test_settings_outside_the_codec_are_rejected_by_name(settings, codec, error):
     with pytest.raises(ValueError, match=error):
         _validate(settings, codec)
+
+
+@pytest.mark.parametrize("vendor", [AcceleratorVendor.AMD, AcceleratorVendor.CPU])
+def test_split_encode_mode_is_rejected_outside_nvenc(vendor):
+    with pytest.raises(ValueError, match="for codec hevc: split_encode_mode"):
+        validate_encoder_settings({"split_encode_mode": "forced"}, codec="hevc", vendor=vendor)
 
 
 @pytest.mark.parametrize(
@@ -222,7 +236,7 @@ def test_probe_reads_the_video_stream():
         (dict(color_space="smpte170m"), "color_space", AvColorspace.ITU601),
         (dict(color_range="jpeg"), "color_range", AvColorRange.JPEG),
         (dict(drop=("color_range",)), "color_range", AvColorRange.MPEG),
-        (dict(drop=("color_space",)), "color_space", AvColorspace.ITU709),
+        (dict(color_space="bt2020nc"), "color_space", AvColorspace.BT2020),
         (dict(sample_aspect_ratio="8:9"), "sample_aspect_ratio", Fraction(8, 9)),
         (dict(side_data_list=[{"side_data_type": "Stereo 3D", "type": "side by side"}]), "stereo_layout", "side by side"),
         (dict(side_data_list=[{"side_data_type": "Spherical Mapping", "projection": "equirectangular"}]),
@@ -235,6 +249,30 @@ def test_probe_reads_color_and_spatial_metadata(stream, field, expected):
     assert getattr(_probe(**stream), field) == expected
 
 
+@pytest.mark.parametrize(
+    ("width", "height", "expected"),
+    [
+        (1920, 1080, AvColorspace.ITU709),
+        (1280, 544, AvColorspace.ITU709),
+        (960, 720, AvColorspace.ITU709),
+        (720, 576, AvColorspace.ITU601),
+        (720, 480, AvColorspace.ITU601),
+    ],
+)
+@pytest.mark.parametrize("tag", [dict(drop=("color_space",)), dict(color_space="unknown"), dict(color_space="gbr")])
+def test_untagged_color_space_follows_the_picture_size(width, height, expected, tag):
+    assert _probe(width=width, height=height, **tag).color_space == expected
+
+
+@pytest.mark.parametrize("name", ["smpte240m", "bt2020c", "fcc", "ycgco"])
+@pytest.mark.parametrize(("height", "expected"), [(1080, AvColorspace.ITU709), (480, AvColorspace.ITU601)])
+def test_an_unsupported_color_space_is_read_as_untagged_with_a_warning(name, height, expected, caplog):
+    with caplog.at_level("WARNING", logger="jasna.media.probe"):
+        assert _probe(width=height * 16 // 9, height=height, color_space=name).color_space == expected
+
+    assert name in caplog.text
+
+
 def test_missing_frame_count_falls_back_to_counting():
     with patch("jasna.media.probe._frame_count_from_container", return_value=50):
         assert _probe(nb_frames="0").num_frames == 50
@@ -245,6 +283,57 @@ def test_probe_counts_a_transport_stream_whose_end_has_no_timestamps(tmp_path):
 
     assert meta.num_frames == pytest.approx(24, abs=1)
     assert meta.duration == pytest.approx(2.0, abs=0.1)
+
+
+def _packets(steps: list[float], *, ticks: int = 3003, durations=None) -> list[tuple[int, int]]:
+    """Packets in display order, each ``steps`` frames of ``ticks`` after the one before."""
+    pts = [0]
+    for step in steps:
+        pts.append(pts[-1] + round(step * ticks))
+    return list(zip(pts, durations or [ticks] * len(pts)))
+
+
+_EVEN = [1.0] * 99
+_STACKED_ONCE = [1.0] * 40 + [0.02, 1.98] + [1.0] * 57
+
+
+@pytest.mark.parametrize(
+    ("packets", "frame_ticks", "expected"),
+    [
+        (_packets(_EVEN), Fraction(3003), 3003),
+        (_packets(_STACKED_ONCE), Fraction(3003), 3003),
+        (_packets(_EVEN, durations=[3003, 3003, 3004] * 33 + [3003]), Fraction(3003), 3003),
+        (_packets(_EVEN, ticks=33, durations=[33, 33, 34] * 33 + [33]), Fraction(1001, 30), 33),
+        (_packets(_EVEN, durations=[3003, 6006] * 50), Fraction(3003), None),
+        (_packets([2.0] * 99), Fraction(3003), None),
+        (_packets([0.8] * 50 + [1.2] * 49), Fraction(3003), None),
+        (_packets(_EVEN, ticks=1501), Fraction(3003), None),
+        (_packets(_EVEN)[:10], Fraction(3003), None),
+        ([(None, 3003), *_packets(_EVEN)], Fraction(3003), None),
+        ([(pts, 0) for pts, _ in _packets(_EVEN)], Fraction(3003), None),
+    ],
+    ids=[
+        "even", "one-frame-stacked-on-its-neighbour", "durations-a-tick-apart", "millisecond-time-base",
+        "durations-differ", "timestamps-at-half-the-rate", "timestamps-speed-up-and-slow-down",
+        "durations-of-half-a-frame", "too-few-packets", "a-packet-without-a-timestamp", "no-durations",
+    ],
+)
+def test_one_duration_paces_the_frames_only_when_durations_rate_and_timestamps_agree(
+    packets, frame_ticks, expected
+):
+    assert constant_frame_ticks(packets, frame_ticks) == expected
+
+
+def test_probe_reads_the_frame_duration_of_a_video_with_stacked_timestamps(tmp_path):
+    meta = get_video_meta_data(str(write_stacked_timestamp_source(tmp_path)))
+
+    assert meta.constant_frame_ticks * meta.time_base == Fraction(1, 30)
+
+
+def test_probe_reads_no_frame_duration_from_a_variable_frame_rate_video(tmp_path):
+    meta = get_video_meta_data(str(write_variable_frame_rate_source(tmp_path / "vfr.mp4")))
+
+    assert meta.constant_frame_ticks is None
 
 
 def test_ffprobe_failure_raises():

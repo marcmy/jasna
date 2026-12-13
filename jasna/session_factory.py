@@ -21,24 +21,26 @@ from jasna.session_config import (
     SecondaryRestorationName,
     SessionConfig,
     UpscaleModelName,
-    ltx_unsupported_options,
 )
 
 if TYPE_CHECKING:
     import torch
 
     from jasna.accelerator import AcceleratorVendor
-
+    from jasna.engine_compiler import EngineCompilationRequest
+    from jasna.gpu_memory import GpuReading, RamReading
     from jasna.ltx.model_files import LtxModelFiles
     from jasna.ltx.super_res import LtxSuperRes
     from jasna.media.probe import VideoMetadata
-    from jasna.media.splice import KeyframeIndex, SplicePlan
+    from jasna.media.splice import SplicePlan
+    from jasna.memory_plan import MemoryPlan
     from jasna.mosaic.rfdetr import RfDetrMosaicDetectionModel
     from jasna.mosaic.yolo import YoloMosaicDetectionModel
     from jasna.mosaic_scan import MosaicSamples
     from jasna.pipeline import Pipeline
     from jasna.restorer.restoration_pipeline import RestorationPipeline
     from jasna.restorer.sd15_inpaint_restorer import Sd15InpaintRestorer
+    from jasna.segment_job import NoMosaics, SegmentJob, WholeVideo
     from jasna.segments import SegmentRange
     from jasna.upscale import FrameUpscaler, Size
 
@@ -55,6 +57,8 @@ class RestorationSession:
     log_callback: Callable[[str], None] | None
     ltx_files: "LtxModelFiles | None" = None
     ltx_super_res: "LtxSuperRes | None" = None
+    ltx_worker: "object | None" = None
+    """The idle LTX worker a finished job left for the next one (``ModelRuntime.leave_worker``)."""
     _detection_key: tuple | None = None
     _detection_model: "DetectionModel | None" = None
 
@@ -86,7 +90,22 @@ class RestorationSession:
             self._detection_key = key
         return self._detection_model
 
+    def take_ltx_worker(self):
+        """The idle LTX worker left for this job, if it is still running."""
+        worker, self.ltx_worker = self.ltx_worker, None
+        if worker is not None and not worker.running():
+            logger.warning("The LTX worker kept from the previous video has stopped; starting a new one")
+            worker.close()
+            return None
+        return worker
+
+    def stop_ltx_worker(self) -> None:
+        worker, self.ltx_worker = self.ltx_worker, None
+        if worker is not None:
+            worker.close()
+
     def close(self) -> None:
+        self.stop_ltx_worker()
         if self._detection_model is not None:
             self._detection_model.close()
             self._detection_model = None
@@ -94,9 +113,22 @@ class RestorationSession:
             self.ltx_super_res.close()
             self.ltx_super_res = None
         if self.restoration_pipeline is not None:
-            self.restoration_pipeline.restorer.close()
-            if self.restoration_pipeline.secondary_restorer is not None:
-                self.restoration_pipeline.secondary_restorer.close()
+            self.restoration_pipeline.close()
+
+
+def _detection_engine_request(
+    device: str, detection_model_name: str, detection_model_path: Path, batch_size: int, fp16: bool
+) -> "EngineCompilationRequest":
+    from jasna.engine_compiler import EngineCompilationRequest
+
+    return EngineCompilationRequest(
+        device=device,
+        fp16=fp16,
+        detection=True,
+        detection_model_name=detection_model_name,
+        detection_model_path=str(detection_model_path),
+        detection_batch_size=batch_size,
+    )
 
 
 def build_compiled_detection_model(
@@ -110,18 +142,11 @@ def build_compiled_detection_model(
     log_callback: Callable[[str], None] | None,
 ) -> "DetectionModel":
     """Compile the detector's TensorRT engine if it is missing, then load the detector."""
-    from jasna.engine_compiler import EngineCompilationRequest, ensure_engines_compiled
+    from jasna.engine_compiler import ensure_engines_compiled
     from jasna.mosaic.detection_registry import build_detection_model
 
     ensure_engines_compiled(
-        EngineCompilationRequest(
-            device=str(device),
-            fp16=fp16,
-            detection=True,
-            detection_model_name=detection_model_name,
-            detection_model_path=str(detection_model_path),
-            detection_batch_size=batch_size,
-        ),
+        _detection_engine_request(str(device), detection_model_name, detection_model_path, batch_size, fp16),
         log_callback=log_callback,
     )
     return build_detection_model(
@@ -213,28 +238,24 @@ def frame_upscale_size(config: SessionConfig, width: int, height: int) -> "Size 
     return upscaled_size(width, height, config.upscale_height)
 
 
-NOTHING_TO_DO = (
-    "Nothing to do: turn on Frame Generation, Upscale, LUT, Sharpen, Deinterlace (for interlaced video) "
-    "or Reduce 60 FPS to 30 FPS"
-)
-
-
-def nothing_to_do(config: SessionConfig, metadata: "VideoMetadata") -> str:
-    """Why a job without a restoration model that does not change the video of ``metadata`` stops."""
-    if config.upscale_model != "none":
-        return f"Nothing to do: the video is already {int(metadata.video_height)} px tall, so there is nothing to upscale"
-    return NOTHING_TO_DO
+def nothing_to_upscale(config: SessionConfig, metadata: "VideoMetadata") -> str | None:
+    """Why a job without a restoration model stops: it asks for an upscale the video of
+    ``metadata`` is already tall enough for, and for nothing else that changes the video. Without
+    an upscale such a job encodes the video again with the output settings."""
+    if config.upscale_model == "none" or changes_whole_video(config, metadata):
+        return None
+    return f"Nothing to do: the video is already {int(metadata.video_height)} px tall, so there is nothing to upscale"
 
 
 def changes_whole_video(config: SessionConfig, metadata: "VideoMetadata") -> bool:
     """Whether the job changes the video of ``metadata`` beyond restoring mosaics: frame
     generation, an upscale, a LUT, sharpening, deinterlacing or a frame-rate retarget."""
+    from jasna.segment_job import changes_every_frame
+
     return (
         config.frame_generation != "none"
         or frame_upscale_size(config, int(metadata.video_width), int(metadata.video_height)) is not None
-        or config.lut_path is not None
-        or config.sharpen_strength > 0
-        or config.deinterlace_for(metadata) != "off"
+        or changes_every_frame(config, metadata)
         or config.frame_rate(metadata, keeps_source_rate=False).active
     )
 
@@ -247,21 +268,47 @@ def ensure_frame_upscale_engines(
     log_callback: Callable[[str], None] | None,
 ) -> None:
     """Compile the TensorRT engines a network upscaler needs for this source size (NVIDIA)."""
-    from jasna.engine_compiler import EngineCompilationRequest, ensure_engines_compiled
+    from jasna.engine_compiler import ensure_engines_compiled
+
+    request = _frame_upscale_engine_request(config, source_size, output_size)
+    if request is not None:
+        ensure_engines_compiled(request, log_callback=log_callback)
+
+
+def _frame_upscale_engine_request(
+    config: SessionConfig, source_size: "Size", output_size: "Size"
+) -> "EngineCompilationRequest | None":
+    from jasna.engine_compiler import EngineCompilationRequest
     from jasna.upscale.network import UPSCALE_NETWORKS, network_input_sizes
 
     network = UPSCALE_NETWORKS.get(config.upscale_model)
     if network is None:
-        return
-    ensure_engines_compiled(
-        EngineCompilationRequest(
-            device=config.device,
-            fp16=bool(config.fp16),
-            upscale_model=config.upscale_model,
-            upscale_input_sizes=list(network_input_sizes(network, source_size, output_size)),
-        ),
-        log_callback=log_callback,
+        return None
+    return EngineCompilationRequest(
+        device=config.device,
+        fp16=bool(config.fp16),
+        upscale_model=config.upscale_model,
+        upscale_input_sizes=list(network_input_sizes(network, source_size, output_size)),
     )
+
+
+def engine_requests(
+    config: SessionConfig, models: frozenset[RestorationModelName], source_size: "Size | None"
+) -> tuple["EngineCompilationRequest", ...]:
+    """The TensorRT engine requests of a job that runs ``models`` (``job_models``) on a video of
+    ``source_size``; None (an image) needs no frame upscaler engines."""
+    requests = []
+    if config.restoration_model_name != "none":
+        requests.append(_detection_engine_request(
+            config.device, config.detection_model_name, config.detection_model_path, int(config.batch_size),
+            bool(config.fp16),
+        ))
+    if _runs_basicvsrpp(config, models):
+        requests.append(_basicvsrpp_engine_request(config, config.device, models))
+    upscale_size = None if source_size is None else frame_upscale_size(config, *source_size)
+    if upscale_size is not None:
+        requests.append(_frame_upscale_engine_request(config, source_size, upscale_size))
+    return tuple(request for request in requests if request is not None)
 
 
 def build_frame_upscaler(
@@ -308,9 +355,11 @@ def build_frame_upscaler(
 
 def secondary_restorations_for(vendor: "AcceleratorVendor") -> tuple[SecondaryRestorationName, ...]:
     """The secondary restorers a GPU of ``vendor`` can run."""
-    from jasna.accelerator import AcceleratorVendor
+    from jasna.accelerator import AcceleratorVendor, linux_arm64
 
     if vendor is AcceleratorVendor.NVIDIA:
+        if linux_arm64():
+            return ("none", "unet-4x", "tvai")
         return get_args(SecondaryRestorationName)
     if vendor is AcceleratorVendor.AMD:
         return ("none", "unet-4x")
@@ -320,13 +369,69 @@ def secondary_restorations_for(vendor: "AcceleratorVendor") -> tuple[SecondaryRe
 def upscale_models_for(vendor: "AcceleratorVendor", platform: str) -> tuple[UpscaleModelName, ...]:
     """The whole-video upscalers a GPU of ``vendor`` can run on ``platform``: the AI networks on
     NVIDIA and AMD, RTX Super Res only on NVIDIA, DLSS 5 only on NVIDIA under Windows."""
-    from jasna.accelerator import AcceleratorVendor
+    from jasna.accelerator import AcceleratorVendor, linux_arm64
 
-    if vendor is AcceleratorVendor.NVIDIA:
+    if vendor is AcceleratorVendor.NVIDIA and not linux_arm64():
         return ("none", "span", "realplksr", "rtx-super-res", *(("dlss5",) if platform == "win32" else ()))
-    if vendor is AcceleratorVendor.AMD:
+    if vendor in (AcceleratorVendor.AMD, AcceleratorVendor.NVIDIA):
         return ("none", "span", "realplksr")
     return ("none",)
+
+
+def secondary_restoration_unavailable_reason(vendor: "AcceleratorVendor", name: SecondaryRestorationName) -> str | None:
+    """Why a GPU of ``vendor`` cannot run the secondary restorer ``name``, or None when it can."""
+    from jasna.accelerator import AcceleratorVendor
+
+    if name in secondary_restorations_for(vendor):
+        return None
+    if vendor is AcceleratorVendor.AMD:
+        return f"Secondary restoration '{name}' is not available in the AMD build yet"
+    if vendor is AcceleratorVendor.NVIDIA:
+        return f"Secondary restoration '{name}' is unavailable on Linux ARM64"
+    return f"Secondary restoration '{name}' needs a GPU"
+
+
+def upscale_model_unavailable_reason(device: "torch.device", name: UpscaleModelName) -> str | None:
+    """Why the GPU ``device`` cannot run the whole-video upscaler ``name`` on this system, or
+    None when it can."""
+    from jasna.accelerator import AcceleratorVendor, vendor_for_device
+
+    if name == "dlss5":
+        from jasna.upscale.dlss5 import dlss5_runtime_dir, dlss5_unavailable_reason
+
+        return dlss5_unavailable_reason(device, dlss5_runtime_dir())
+    vendor = vendor_for_device(device)
+    if name in upscale_models_for(vendor, sys.platform):
+        return None
+    if vendor is AcceleratorVendor.NVIDIA:
+        return "RTX Super Resolution is unavailable on Linux ARM64"
+    return "Upscaling needs a GPU" if vendor is AcceleratorVendor.CPU else UPSCALE_RTX_NEEDS_NVIDIA
+
+
+def capability_problems(config: SessionConfig) -> list[str]:
+    """Why this PC cannot run a job with ``config``: what its options need that the GPU
+    ``config.device`` or the system lacks."""
+    import torch
+
+    from jasna.accelerator import supports_frame_generation, vendor_for_device
+
+    device = torch.device(config.device)
+    reasons = (
+        FRAME_GENERATION_NEEDS_RTX_40
+        if config.frame_generation != "none" and not supports_frame_generation(device) else None,
+        secondary_restoration_unavailable_reason(vendor_for_device(device), config.secondary_restoration),
+        upscale_model_unavailable_reason(device, config.upscale_model),
+    )
+    return [reason for reason in reasons if reason is not None]
+
+
+def require_runnable(config: SessionConfig, *, has_ranges: bool, streaming: bool) -> None:
+    """The last check before a job runs. The CLI and the GUI report these mistakes in their own
+    words before they start a job, so a raise here is a job that skipped them."""
+    problems = [problem.message for problem in config.option_problems(has_ranges=has_ranges, streaming=streaming)]
+    problems += capability_problems(config)
+    if problems:
+        raise ValueError(problems[0])
 
 
 def build_restoration_session(
@@ -334,39 +439,15 @@ def build_restoration_session(
     *,
     log_callback: Callable[[str], None] | None,
 ) -> RestorationSession:
+    """Load the models of ``config``. Whether its options can run is each job's
+    ``require_runnable``: a session is reused by jobs with other options."""
     import torch
 
-    from jasna.accelerator import is_amd_device, log_amd_backend, supports_frame_generation, vendor_for_device
+    from jasna.accelerator import is_amd_device, log_amd_backend
 
     device = torch.device(config.device)
     if is_amd_device(device):
         log_amd_backend(device)
-    if config.frame_generation != "none" and not supports_frame_generation(device):
-        raise ValueError(FRAME_GENERATION_NEEDS_RTX_40)
-    if config.tvai_denoise and config.secondary_restoration != "tvai":
-        raise ValueError("TVAI Denoise requires secondary restoration 'tvai'")
-    vendor = vendor_for_device(device)
-    if config.secondary_restoration not in secondary_restorations_for(vendor):
-        raise ValueError(
-            f"Secondary restoration '{config.secondary_restoration}' is not available in the AMD build yet"
-        )
-    if config.upscale_model == "dlss5":
-        from jasna.upscale.dlss5 import dlss5_runtime_dir, dlss5_unavailable_reason
-
-        reason = dlss5_unavailable_reason(device, dlss5_runtime_dir())
-        if reason:
-            raise ValueError(reason)
-    elif config.upscale_model not in upscale_models_for(vendor, sys.platform):
-        raise ValueError(UPSCALE_RTX_NEEDS_NVIDIA)
-    if config.restoration_model_name == "ltx" and ltx_unsupported_options(
-        routing=config.ltx_auto_split_percent is not None,
-        secondary_restoration=config.secondary_restoration,
-        denoise_strength=config.denoise_strength,
-    ):
-        raise ValueError(
-            "LTX restoration supports only RTX Super Res as secondary restoration, "
-            "and denoise only with LTX only for big mosaics, where it applies to the small ones"
-        )
     session = RestorationSession(device=device, restoration_pipeline=None, log_callback=log_callback)
     provide_restoration_models(
         config, session, frozenset({config.restoration_model_name}), log_callback=log_callback
@@ -383,9 +464,8 @@ def provide_restoration_models(
 ) -> None:
     """Load each of ``models`` the session does not hold yet; LTX with ``ltx_auto_split_percent``
     also needs BasicVSR++ for the small mosaics."""
-    routed = "ltx" in models and config.ltx_auto_split_percent is not None
-    if ("basicvsrpp" in models or routed) and session.restoration_pipeline is None:
-        session.restoration_pipeline = _build_basicvsrpp_pipeline(config, session.device, log_callback=log_callback)
+    if _runs_basicvsrpp(config, models) and session.restoration_pipeline is None:
+        session.restoration_pipeline = _build_basicvsrpp_pipeline(config, session.device, models, log_callback=log_callback)
     if "ltx" in models and session.ltx_files is None:
         session.ltx_files = _ltx_model_files(config, session.device)
     if "ltx" in models and config.secondary_restoration == "rtx-super-res" and session.ltx_super_res is None:
@@ -396,30 +476,42 @@ def provide_restoration_models(
         )
 
 
+def _runs_basicvsrpp(config: SessionConfig, models: frozenset[RestorationModelName]) -> bool:
+    return "basicvsrpp" in models or ("ltx" in models and config.ltx_auto_split_percent is not None)
+
+
+def _basicvsrpp_engine_request(
+    config: SessionConfig, device: str, models: frozenset[RestorationModelName]
+) -> "EngineCompilationRequest":
+    from jasna.engine_compiler import EngineCompilationRequest
+
+    return EngineCompilationRequest(
+        device=device,
+        fp16=bool(config.fp16),
+        # A job that only routes LTX's small mosaics here gains nothing from TensorRT (8 GB card: 188 s
+        # either way) and pays its VRAM and the engine build.
+        # shortcut: a session keeps the pipeline it built first, so a BasicVSR++ job queued after such
+        # a job runs without TensorRT; rebuild the pipeline there if that queue shows up as slow.
+        basicvsrpp=config.compile_basicvsrpp and "basicvsrpp" in models,
+        basicvsrpp_model_path=str(config.model_path("basicvsrpp")),
+        detection=True,
+        detection_model_name=config.detection_model_name,
+        detection_model_path=str(config.detection_model_path),
+        detection_batch_size=int(config.batch_size),
+        unet4x=(config.secondary_restoration == "unet-4x"),
+    )
+
+
 def _build_basicvsrpp_pipeline(
-    config: SessionConfig, device: "torch.device", *, log_callback: Callable[[str], None] | None
+    config: SessionConfig, device: "torch.device", models: frozenset[RestorationModelName], *, log_callback: Callable[[str], None] | None
 ) -> "RestorationPipeline":
-    from jasna.accelerator import is_amd_device
-    from jasna.engine_compiler import EngineCompilationRequest, ensure_engines_compiled
+    from jasna.engine_compiler import ensure_engines_compiled
     from jasna.restorer.basicvsrpp_mosaic_restorer import BasicvsrppMosaicRestorer
     from jasna.restorer.denoise import DenoiseStrength
     from jasna.restorer.restoration_pipeline import RestorationPipeline
 
     model_path = config.model_path("basicvsrpp")
-    compile_result = ensure_engines_compiled(
-        EngineCompilationRequest(
-            device=str(device),
-            fp16=bool(config.fp16),
-            basicvsrpp=config.compile_basicvsrpp and not is_amd_device(device),
-            basicvsrpp_model_path=str(model_path),
-            detection=True,
-            detection_model_name=config.detection_model_name,
-            detection_model_path=str(config.detection_model_path),
-            detection_batch_size=int(config.batch_size),
-            unet4x=(config.secondary_restoration == "unet-4x"),
-        ),
-        log_callback=log_callback,
-    )
+    compile_result = ensure_engines_compiled(_basicvsrpp_engine_request(config, str(device), models), log_callback=log_callback)
     return RestorationPipeline(
         restorer=BasicvsrppMosaicRestorer(
             checkpoint_path=str(model_path),
@@ -433,24 +525,28 @@ def _build_basicvsrpp_pipeline(
     )
 
 
-LTX_FAST_NEEDS_BLACKWELL = "The fast LTX model needs an RTX 50-series (Blackwell) GPU"
+def ltx_unavailable_reason(device: "torch.device | str", *, fast: bool) -> str | None:
+    """Why the GPU ``device`` cannot run LTX (its ``fast`` model when asked), or None when it can."""
+    from jasna.accelerator import TRITON_HIP_ARCHITECTURES, amd_gpu_architecture, is_amd_device, supports_nvfp4
+
+    if fast and not supports_nvfp4(device):
+        return "The fast LTX model needs an RTX 50-series (Blackwell) GPU"
+    if is_amd_device(device) and (architecture := amd_gpu_architecture(device)) not in TRITON_HIP_ARCHITECTURES:
+        return (
+            f"LTX can't run on this AMD GPU ({architecture}): it needs a Radeon RX 7000 or 9000 series GPU. "
+            "Use BasicVSR++ instead."
+        )
+    return None
 FRAME_GENERATION_NEEDS_RTX_40 = "Frame generation needs an NVIDIA RTX 40-series or newer GPU"
 UPSCALE_RTX_NEEDS_NVIDIA = "RTX Super Res upscaling needs an NVIDIA GPU"
 
 
 def _ltx_model_files(config: SessionConfig, device: "torch.device") -> "LtxModelFiles":
     from jasna.ltx.model_files import LtxModelFiles
-
-    from jasna.accelerator import TRITON_HIP_ARCHITECTURES, amd_gpu_architecture, is_amd_device, supports_nvfp4
     from jasna.ltx.transformer import require_kernels
 
-    if config.ltx_fast and not supports_nvfp4(device):
-        raise ValueError(LTX_FAST_NEEDS_BLACKWELL)
-    if is_amd_device(device) and (architecture := amd_gpu_architecture(device)) not in TRITON_HIP_ARCHITECTURES:
-        raise ValueError(
-            f"LTX can't run on this AMD GPU ({architecture}): it needs a Radeon RX 7000 or 9000 series GPU. "
-            "Use BasicVSR++ instead."
-        )
+    if (reason := ltx_unavailable_reason(device, fast=config.ltx_fast)) is not None:
+        raise ValueError(reason)
     require_kernels(device)
     if config.ltx_trial:
         from jasna.ltx.model_files import LTX_TRIAL_NOTICE
@@ -471,136 +567,6 @@ def _ltx_model_files(config: SessionConfig, device: "torch.device") -> "LtxModel
         encoder=config.ltx_vae_encoder,
         decoder=config.ltx_vae_decoder,
     )
-
-
-def segment_job_config(config: SessionConfig, source_codec: str, input_video: Path) -> SessionConfig:
-    """A segment job copies the parts it leaves alone, so its output keeps the source codec.
-    The CQ and custom encoder settings were chosen for ``config.codec`` (``tune=uhq`` of
-    av1_nvenc fails on h264_nvenc), so another codec gets only its own default CQ."""
-    if source_codec == config.codec:
-        return config
-    from jasna.media.encoder_settings import encoder_cq_spec
-
-    cq = encoder_cq_spec(source_codec, config.encoder_vendor).default
-    logger.warning(
-        "%s: the output keeps the source codec %s so the parts without changes can be copied; "
-        "the CQ and custom encoder settings are for %s and are not used (%s CQ %d)",
-        input_video.name,
-        source_codec.upper(),
-        config.codec.upper(),
-        source_codec.upper(),
-        cq,
-    )
-    return replace(config, codec=source_codec, encoder_settings={"cq": cq})
-
-
-@dataclass(frozen=True)
-class SpliceSource:
-    """A video that can be restored in parts: its metadata, codec and keyframes."""
-
-    metadata: "VideoMetadata"
-    codec: str
-    index: "KeyframeIndex"
-
-
-def splice_source(config: SessionConfig, source: Path, output: Path) -> SpliceSource:
-    """Raises ``SmartRenderCompatibilityError`` when ``source`` cannot be restored in parts
-    into ``output``."""
-    from jasna.accelerator import AcceleratorVendor
-    from jasna.media.frame_rate import retarget_requested
-    from jasna.media.probe import restoration_metadata
-    from jasna.media.splice import (
-        SmartRenderCompatibilityError,
-        canonical_codec,
-        probe_keyframes,
-        validate_smart_render,
-    )
-
-    if config.frame_generation != "none":
-        # Copied parts keep the source frame rate, so they cannot sit next to doubled ones.
-        raise SmartRenderCompatibilityError("Smart rendering cannot be combined with frame generation")
-    if config.upscale_model != "none":
-        # Copied parts keep the source size, so they cannot sit next to upscaled ones.
-        raise SmartRenderCompatibilityError("Smart rendering cannot be combined with upscaling")
-    metadata = restoration_metadata(str(source), config.deinterlace)
-    if metadata.field_rate:
-        # Copied parts keep the source frame rate, so they cannot sit next to doubled ones.
-        raise SmartRenderCompatibilityError("Smart rendering cannot be combined with double frame rate deinterlacing")
-    codec = canonical_codec(metadata.codec_name)
-    validate_smart_render(
-        metadata,
-        output_path=output,
-        codec=codec,
-        retarget_high_fps=retarget_requested(
-            config.retarget_high_fps, config.restoration_model_name, keeps_source_rate=True, field_rate=False
-        ),
-        encoder_vendor=AcceleratorVendor(config.encoder_vendor),
-    )
-    return SpliceSource(metadata, codec, probe_keyframes(source, metadata))
-
-
-@dataclass(frozen=True)
-class SegmentJob:
-    """A job that restores ranges and copies the rest: its config in the source codec, the
-    plan of its ranges and the source's restoration metadata, probed once for both."""
-
-    config: SessionConfig
-    splice_plan: "SplicePlan"
-    metadata: "VideoMetadata"
-
-    @property
-    def reencodes_whole_video(self) -> bool:
-        """With the CPU encoder, or past the GPU encoder's B-frame cap, the ranges cannot be cut
-        out, so the pipeline re-encodes the whole video with BasicVSR++ and keeps no finished parts."""
-        from jasna.accelerator import AcceleratorVendor
-        from jasna.media.splice import must_reencode_whole_video
-
-        return must_reencode_whole_video(
-            self.config.codec, self.splice_plan.index, AcceleratorVendor(self.config.encoder_vendor)
-        )
-
-
-def _require_ltx_cuts(config: SessionConfig, spliced: SpliceSource) -> None:
-    """LTX restores ranges only as cut-out parts, which the CPU encoder cannot make and the GPU
-    encoder cannot match past its B-frame cap."""
-    from jasna.accelerator import AcceleratorVendor
-    from jasna.media.splice import SmartRenderCompatibilityError, h264_b_frames_over_cap
-
-    if config.encoder_vendor == AcceleratorVendor.CPU:
-        raise SmartRenderCompatibilityError(
-            "The CPU video encoder cannot cut LTX ranges out of a video; use the GPU encoder, "
-            "restore the ranges with BasicVSR++, or clear them to restore the whole video with LTX"
-        )
-    if h264_b_frames_over_cap(spliced.codec, spliced.index, AcceleratorVendor(config.encoder_vendor)):
-        raise SmartRenderCompatibilityError(
-            f"This H.264 video uses {spliced.index.max_b_frames} consecutive B-frames, more than the GPU encoder "
-            "can match, so LTX ranges cannot be cut out of it; restore the ranges with BasicVSR++, "
-            "or clear them to restore the whole video with LTX"
-        )
-
-
-def plan_segment_job(
-    config: SessionConfig, source: Path, spliced: SpliceSource, segments: "tuple[SegmentRange, ...]"
-) -> SegmentJob:
-    from jasna.media.splice import build_splice_plan
-    from jasna.segments import job_models
-
-    if "ltx" in job_models(config.restoration_model_name, segments):
-        _require_ltx_cuts(config, spliced)
-    plan = build_splice_plan(segments, spliced.index, duration=spliced.metadata.duration)
-    if config.lut_path is not None or config.sharpen_strength > 0 or config.deinterlace_for(spliced.metadata) != "off":
-        logger.info(
-            "%s: a color LUT, sharpening or deinterlacing applies, so the parts without ranges are encoded again",
-            source.name,
-        )
-        plan = plan.reencoding_copies()
-    job_config = segment_job_config(config, spliced.codec, source)
-    if job_config.fmp4:
-        logger.warning(
-            "Fragmented MP4 is not available with segment processing; the output is assembled after processing finishes"
-        )
-        job_config = replace(job_config, fmp4=False)
-    return SegmentJob(job_config, plan, spliced.metadata)
 
 
 def scan_video(
@@ -629,6 +595,62 @@ def scan_video(
     )
 
 
+def find_mosaic_segments(
+    config: SessionConfig,
+    session: RestorationSession,
+    source: Path,
+    output: Path,
+    *,
+    on_progress: Callable[[float, float], None],
+) -> "SegmentJob | WholeVideo | NoMosaics":
+    """The job of ``config.auto_segments`` for a video without ranges of its own: every frame of
+    ``source`` is scanned with the job's detector and threshold, and the job restores the scenes with
+    mosaics (``mosaic_segments``) and copies the rest. A video that cannot be restored in parts into
+    ``output``, or would gain nothing from it, is restored whole, decided before the scan where it
+    can be. ``on_progress`` gets the scan's fraction done and seconds left."""
+    from jasna.ltx.tracks import track_max_gap
+    from jasna.media.splice import SmartRenderCompatibilityError
+    from jasna.mosaic_scan import mosaic_segments, scan_frame_scores
+    from jasna.segment_job import NoMosaics, plan_found_segments, restored_whole, splice_source, whole_video_reason
+    from jasna.vr180 import resolve_vr_mode
+
+    try:
+        spliced = splice_source(config, source, output)
+    except SmartRenderCompatibilityError as exc:
+        return restored_whole(source, str(exc))
+    reason = whole_video_reason(config, spliced)
+    if reason is not None:
+        return restored_whole(source, reason)
+    metadata = spliced.metadata
+    times, scores = scan_frame_scores(
+        session.detection_model_for(config),
+        source,
+        metadata,
+        stereo=resolve_vr_mode(config.vr_mode, metadata, source).layout(metadata),
+        batch_size=config.batch_size,
+        device=session.device,
+        decode_backend=config.decode_backend,
+        deinterlace=config.deinterlace,
+        disable_progress=config.disable_progress,
+        on_progress=on_progress,
+    )
+    segments = mosaic_segments(
+        times,
+        scores,
+        threshold=config.detection_score_threshold,
+        duration=metadata.duration,
+        bridged_frames=(
+            track_max_gap(config.max_detection_gap) if config.restoration_model_name == "ltx"
+            else config.max_detection_gap
+        ),
+        min_frames=config.min_detection_duration,
+    )
+    if not segments:
+        logger.info("%s: no mosaics found", source.name)
+        return NoMosaics()
+    return plan_found_segments(config, source, spliced, segments)
+
+
 def find_resume_output(
     config: SessionConfig, source: Path, output: Path, segments: "tuple[SegmentRange, ...]"
 ) -> Path | None:
@@ -637,6 +659,7 @@ def find_resume_output(
     it; ranges that cannot be restored in parts raise as the run would."""
     from jasna.job_resume import ResumeJob, saved_outputs
     from jasna.media.probe import get_video_meta_data
+    from jasna.segment_job import plan_segment_job, splice_source
 
     candidates = saved_outputs(config, output)
     if not candidates:
@@ -663,9 +686,11 @@ def build_pipeline(
     segments: "tuple[SegmentRange, ...] | None" = None,
     splice_plan: "SplicePlan | None" = None,
     source_metadata: "VideoMetadata | None" = None,
+    keeps_ltx_worker: Callable[[], bool] | None = None,
 ) -> "Pipeline":
     """A per-video ``Pipeline``; the session first loads any model the segments ask for.
-    ``source_metadata`` is the restoration metadata a plan already probed."""
+    ``source_metadata`` is the restoration metadata a plan already probed; ``keeps_ltx_worker``
+    as in ``build_job_pipeline`` (None: the job is not part of a queue)."""
     from jasna.pipeline import Pipeline
     from jasna.segments import job_models
 
@@ -681,6 +706,7 @@ def build_pipeline(
         segments=segments,
         splice_plan=splice_plan,
         source_metadata=source_metadata,
+        keeps_ltx_worker=keeps_ltx_worker,
     )
 
 
@@ -692,17 +718,99 @@ def build_job_pipeline(
     segment_job: SegmentJob | None,
     *,
     progress_callback: Callable | None,
+    keeps_ltx_worker: Callable[[], bool],
+    streaming: bool,
 ) -> "Pipeline":
-    """The pipeline of a job: ``segment_job`` when it restores ranges, else the whole video."""
+    """The pipeline of a job: ``segment_job`` when it restores ranges, else the whole video.
+    ``keeps_ltx_worker`` is asked once the job finished: whether the session's next job restores
+    with LTX too, so this job's LTX worker stays running for it instead of starting again.
+    ``streaming``: the job plays as an HLS stream instead of writing ``output_video``."""
+    checked = segment_job.config if segment_job is not None else config
+    if segment_job is None and config.auto_segments and config.fmp4:
+        # Keep the auto option checks, but fMP4 is valid when discovery fell back to
+        # a whole video. Only actual ranges turn it off in plan_segment_job.
+        checked = replace(config, fmp4=False)
+    require_runnable(
+        checked,
+        has_ranges=segment_job is not None or config.auto_segments,
+        streaming=streaming,
+    )
     if segment_job is None:
-        return build_pipeline(config, session, input_video, output_video, progress_callback=progress_callback)
+        return build_pipeline(
+            config, session, input_video, output_video,
+            progress_callback=progress_callback, keeps_ltx_worker=keeps_ltx_worker,
+        )
     return build_pipeline(
         segment_job.config,
         session,
         input_video,
         output_video,
         progress_callback=progress_callback,
+        keeps_ltx_worker=keeps_ltx_worker,
         segments=segment_job.splice_plan.segments,
         splice_plan=segment_job.splice_plan,
         source_metadata=segment_job.metadata,
     )
+
+
+def job_memory_plan(
+    config: SessionConfig,
+    models: frozenset[RestorationModelName],
+    *,
+    source_size: tuple[int, int],
+    reading: "GpuReading",
+    ram: "RamReading",
+    video_encoder_bytes: int | None,
+) -> "MemoryPlan":
+    """The memory plan of a job that restores with ``models`` a video of ``source_size``, from the GPU
+    ``reading`` and the ``ram`` it starts from: who holds memory in each pass and how much, from the
+    memory cost table. ``video_encoder_bytes`` is the output encoder's VRAM (0 for none on the GPU), None
+    where it is not measured. A segment render is planned from the reading too, though its decisions follow
+    the card's size, so the plan shows where those fixed budgets exceed what the card has free."""
+    from jasna.memory_costs import DENOISE_ACTIVATION_RESERVE, SEGMENT_DECODER_WEIGHTS, page_lock_budget
+    from jasna.memory_plan import Grant, Holder, MemoryPlan, PassPlan
+
+    restores = models - {"none"}
+    on_card = (Holder("detector", None),) if restores else ()
+    video_decoder = () if config.decode_backend == "pyav-sw" else (Holder("video_decoder", None),)
+    writer = (
+        (Holder("video_encoder", video_encoder_bytes),)
+        + ((Holder("frame_generation", None),) if config.frame_generation != "none" else ())
+        + ((Holder(f"upscaler_{config.upscale_model}", None),)
+           if frame_upscale_size(config, *source_size) is not None else ())
+    )
+    usable = reading.usable
+    passes = []
+    grants = {}
+    if "ltx" in models:
+        beside_ltx = (
+            ((Holder("basicvsrpp", None),) if config.ltx_auto_split_percent is not None else ())
+            + ((Holder("super_resolution", None),) if config.secondary_restoration == "rtx-super-res" else ())
+        )
+        denoise = PassPlan("denoise", usable, (*on_card, Holder("activations", DENOISE_ACTIVATION_RESERVE.bytes)),
+                           "resident_blocks")
+        compose = PassPlan(
+            "compose", usable,
+            (*on_card, *video_decoder, *beside_ltx, Holder("decoder", SEGMENT_DECODER_WEIGHTS.bytes), *writer),
+            "decode",
+        )
+        passes += [
+            PassPlan("scan", usable, (*on_card, *video_decoder), None),
+            PassPlan("encode", usable, (*on_card, Holder("encoder", None)), None),
+            denoise,
+            compose,
+        ]
+        beside_writer = Grant("compose", usable - sum(holder.size or 0 for holder in writer))
+        grants |= {
+            "large canvas": beside_writer,
+            "segment large canvas": beside_writer,
+            "resident blocks": Grant("denoise", denoise.left),
+            "decode budget": Grant("compose", compose.left),
+        }
+        if sys.platform == "win32":
+            passes.append(PassPlan("ram", ram.left, (Holder("page_locked_blocks", page_lock_budget(ram.total)),), None))
+    if restores - {"ltx"} or not restores:
+        restorers = tuple(Holder(model, None) for model in sorted(restores - {"ltx"}))
+        passes.append(PassPlan("restore" if restorers else "write", usable,
+                               (*on_card, *video_decoder, *restorers, *writer), None))
+    return MemoryPlan(tuple(passes), grants)

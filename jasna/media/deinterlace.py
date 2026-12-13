@@ -55,29 +55,34 @@ def bwdif_plane(
 
     The last frame passes itself as ``next_``; the first frame has no ``prev`` and filters with
     ``cur`` in its place. ``intra`` (FFmpeg's first field of the first frame, and the second field
-    of the last one at double rate) interpolates every rebuilt row from ``cur`` alone, as FFmpeg
-    8.1.3 does; earlier 8.1 releases kept the temporal filter within three rows of the top and
-    bottom and counted 16-bit samples as two rows in their row bounds."""
+    of the last one at double rate) interpolates from ``cur`` alone, including the edge rows."""
     height = cur.shape[0]
     out = cur.clone()
     y = torch.arange(1 - kept_parity, height, 2, device=cur.device)
-    if y.numel() == 0:
+    if height < 2:
         return out
     last = height - 1
     m1 = torch.where(y > 0, y - 1, y + 1)
-    p1 = torch.where(y + 1 < height, y + 1, y - 1)
+    p1 = torch.where(y < last, y + 1, y - 1)
+    c, e = _rows(m1, cur), _rows(p1, cur)
+    sp0, sp1 = _COEF_SP
+    if intra:
+        m3 = torch.where(y >= 3, y - 3, p1)
+        p3 = torch.where(y + 3 < height, y + 3, m1)
+        value = (sp0 * (c + e) - sp1 * (_rows(m3, cur) + _rows(p3, cur))) >> 13
+        out[y] = value.clamp(0, peak)
+        return out
+
     m2, p2 = (y - 2).clamp(0, last), (y + 2).clamp(0, last)
     m3, p3 = (y - 3).clamp(0, last), (y + 3).clamp(0, last)
     m4, p4 = (y - 4).clamp(0, last), (y + 4).clamp(0, last)
     edge = ((y < 4) | (y + 5 > height))[:, None]
     spatial = (~((y < 2) | (y + 3 > height)))[:, None]
-    sp0, sp1 = _COEF_SP
     if prev is None:
         prev = cur
     # The two copies of the rebuilt field around it in time: FFmpeg's prev2 and next2.
     early, late = (cur, next_) if second_field else (prev, cur)
 
-    c, e = _rows(m1, cur), _rows(p1, cur)
     early0, late0 = _rows(y, early), _rows(y, late)
     d = (early0 + late0) >> 1
     temporal_diff0 = (early0 - late0).abs()
@@ -112,10 +117,6 @@ def bwdif_plane(
     interpol = torch.minimum(torch.maximum(interpol, d - bound), d + bound).clamp(0, peak)
     rebuilt = torch.where(diff == 0, d, interpol)
 
-    if intra:
-        intra_m3 = torch.where(y > 2, y - 3, y + 1).clamp(0, last)
-        intra_p3 = torch.where(y + 3 < height, y + 3, y - 1).clamp(0, last)
-        rebuilt = ((sp0 * (c + e) - sp1 * (_rows(intra_m3, cur) + _rows(intra_p3, cur))) >> 13).clamp(0, peak)
     out[y] = rebuilt
     return out
 

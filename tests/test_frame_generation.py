@@ -1,7 +1,6 @@
 import importlib.util
 import subprocess
 import sys
-from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -9,10 +8,9 @@ import torch
 
 from factories import FakeFrameGeneration, RecordingWriter, session_config, video_metadata
 from jasna.frame_generation import FrameGenerationWriter
-from jasna.media.splice import SmartRenderCompatibilityError
 from jasna.accelerator import AcceleratorVendor
 from jasna.media.encoder_options import resolve_encoder_options
-from jasna.session_factory import FRAME_GENERATION_NEEDS_RTX_40, build_restoration_session, splice_source
+from jasna.session_factory import FRAME_GENERATION_NEEDS_RTX_40, capability_problems
 
 
 def _values(writer: RecordingWriter) -> list[tuple[int, int]]:
@@ -27,9 +25,9 @@ def _generate_mean(previous, current):
     return ((previous.int() + current.int()) // 2).to(torch.uint8)
 
 
-def _write(pts: list[int]) -> tuple[RecordingWriter, FakeFrameGeneration]:
+def _write(pts: list[int], frame_ticks: int | None = None) -> tuple[RecordingWriter, FakeFrameGeneration]:
     writer, generate = RecordingWriter(), FakeFrameGeneration(_generate_mean)
-    frame_generation = FrameGenerationWriter(writer, generate)
+    frame_generation = FrameGenerationWriter(writer, generate, frame_ticks)
     for value, frame_pts in zip(range(0, 100, 10), pts):
         frame_generation.write(_frame(value), frame_pts)
     frame_generation.finish()
@@ -51,6 +49,17 @@ def test_variable_frame_intervals_keep_their_midpoints():
     assert [pts for _, pts in writer.written] == [0, 1, 2, 4, 6, 10, 14, 18]
 
 
+def test_a_constant_duration_source_gets_its_frames_generated_on_the_even_pace():
+    stacked_then_a_hole = [0, 1000, 1030, 3000, 4000]
+
+    writer, _ = _write(stacked_then_a_hole, frame_ticks=1000)
+
+    written = [pts for _, pts in writer.written]
+    steps = [later - earlier for earlier, later in zip(written, written[1:])]
+    assert len(written) == 10
+    assert all(980 <= step <= 1020 for step in steps)
+
+
 def test_a_swapped_source_pts_pair_still_gives_even_steps_and_frames_in_order():
     writer, _ = _write([0, 6, 3, 9, 12])
 
@@ -68,7 +77,7 @@ def test_one_frame_is_written_once():
 
 def test_a_stopped_job_closes_without_the_held_frame():
     writer, generate = RecordingWriter(), FakeFrameGeneration(_generate_mean)
-    frame_generation = FrameGenerationWriter(writer, generate)
+    frame_generation = FrameGenerationWriter(writer, generate, None)
     for value, pts in zip(range(0, 60, 10), range(6)):
         frame_generation.write(_frame(value), pts)
     frame_generation.close()
@@ -89,11 +98,6 @@ def test_the_bitrate_cap_doubles_with_frame_generation():
     assert int(options[True]["bufsize"]) == 2 * int(options[False]["bufsize"])
 
 
-def test_smart_rendering_is_refused_with_frame_generation():
-    with pytest.raises(SmartRenderCompatibilityError, match="frame generation"):
-        splice_source(session_config(frame_generation="2x"), Path("in.mp4"), Path("out.mp4"))
-
-
 @pytest.mark.parametrize(("vendor", "capability", "supported"), [
     ("nvidia", (8, 9), True), ("nvidia", (12, 0), True), ("nvidia", (8, 6), False), ("amd", (12, 0), False),
 ])
@@ -107,12 +111,9 @@ def test_frame_generation_needs_an_nvidia_rtx_40_or_newer(vendor, capability, su
         assert accelerator.supports_frame_generation("cuda:0") is supported
 
 
-def test_a_session_refuses_frame_generation_on_an_unsupported_gpu():
-    with (
-        patch("jasna.accelerator.supports_frame_generation", return_value=False),
-        pytest.raises(ValueError, match=FRAME_GENERATION_NEEDS_RTX_40),
-    ):
-        build_restoration_session(session_config(device="cpu", frame_generation="2x"), log_callback=None)
+def test_a_job_refuses_frame_generation_on_an_unsupported_gpu():
+    with patch("jasna.accelerator.supports_frame_generation", return_value=False):
+        assert FRAME_GENERATION_NEEDS_RTX_40 in capability_problems(session_config(frame_generation="2x"))
 
 
 GPU_SCRIPT = """

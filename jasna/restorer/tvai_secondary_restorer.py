@@ -12,6 +12,7 @@ import torch
 
 from jasna.frame_queue import FrameQueue
 from jasna.os_utils import subprocess_no_window_kwargs, tvai_setup_problems
+from jasna.pixels import to_uint8
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +57,11 @@ def _build_tvai_filter_args(args: str, *, scale: int) -> str:
             continue
         parts.append((key, value))
     return ":".join(f"{key}={value}" for key, value in parts)
+
+
+def uint8_hwc_frames(frames_nchw: torch.Tensor) -> np.ndarray:
+    """Float ``(T, C, H, W)`` frames in ``[0, 1]`` as the uint8 HWC frames TVAI reads; NaN becomes black."""
+    return to_uint8(frames_nchw.nan_to_num(0.0)).permute(0, 2, 3, 1).contiguous().cpu().numpy()
 
 
 def frames_to_tensor(frames_hwc: list[np.ndarray]) -> torch.Tensor:
@@ -383,13 +389,6 @@ class TvaiSecondaryRestorer:
             f"[i2][temp]blend=all_mode=grainmerge,{enhance}"
         )
 
-    @staticmethod
-    def _to_numpy_hwc(frames_nchw: np.ndarray) -> np.ndarray:
-        x = frames_nchw * np.float32(255.0)
-        np.nan_to_num(x, nan=0.0, copy=False)
-        np.clip(x, 0, 255, out=x)
-        return np.ascontiguousarray(x.transpose(0, 2, 3, 1), dtype=np.uint8)
-
     def push_clip(
         self,
         frames_256: torch.Tensor,
@@ -401,15 +400,15 @@ class TvaiSecondaryRestorer:
         ks = max(0, int(keep_start))
         ke = min(t, int(keep_end))
         if ks >= ke:
-            seq = self._next_seq
-            self._next_seq += 1
-            self._completed[seq] = []
+            with self._seq_lock:
+                seq = self._next_seq
+                self._next_seq += 1
+                self._completed[seq] = []
             return seq
 
         self._ensure_started()
 
-        kept_np = frames_256[ks:ke].cpu().numpy()
-        frames_hwc = self._to_numpy_hwc(kept_np)
+        frames_hwc = uint8_hwc_frames(frames_256[ks:ke])
         n = len(frames_hwc)
 
         with self._seq_lock:
@@ -429,8 +428,12 @@ class TvaiSecondaryRestorer:
             frames = worker.drain_available()
             if frames:
                 with self._worker_locks[wi]:
-                    self._completed.update(self._ledgers[wi].consume(frames))
-        return [(seq, frames_to_tensor(self._completed.pop(seq))) for seq in sorted(self._completed)]
+                    finished = self._ledgers[wi].consume(frames)
+                with self._seq_lock:
+                    self._completed.update(finished)
+        with self._seq_lock:
+            completed, self._completed = self._completed, {}
+        return [(seq, frames_to_tensor(completed[seq])) for seq in sorted(completed)]
 
     @property
     def has_pending(self) -> bool:
@@ -476,7 +479,9 @@ class TvaiSecondaryRestorer:
             with self._worker_locks[wi]:
                 self._pad_stream_too_short_for_tvai_to_emit(wi)
                 remaining = worker.close_stdin_and_drain()
-            self._completed.update(ledger.consume(remaining))
+            finished = ledger.consume(remaining)
+            with self._seq_lock:
+                self._completed.update(finished)
             unfinished = ledger.unfinished_clips()
             ledger.clear()
             worker.restart()

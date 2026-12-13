@@ -88,6 +88,7 @@ def test_a_signed_but_malformed_manifest_is_refused(payload, change):
 @pytest.mark.parametrize(("platform", "version", "current", "applies"), [
     ("linux-nvidia", "0.13.1", "0.13.0", True),
     ("linux-amd", "0.13.1", "0.13.0", False),
+    ("linux-arm64-nvidia", "0.13.1", "0.13.0", False),
     ("linux-nvidia", "0.13.1", "0.12.4", False),
     ("linux-nvidia", "0.13.2", "0.13.0", False),
 ])
@@ -107,14 +108,16 @@ def _serve(monkeypatch, answers: dict):
     monkeypatch.setattr(updater, "UPDATE_PUBLIC_KEY", PUBLIC_KEY)
 
 
-@pytest.mark.parametrize(("machine", "platform"), [("x86_64", "linux-nvidia"), ("AMD64", "linux-nvidia"),
-                                                   ("ARM64", None), ("aarch64", None)])
-def test_only_x64_builds_update_in_place(monkeypatch, machine, platform):
+@pytest.mark.parametrize(("machine", "hip", "platform"), [
+    ("x86_64", None, "linux-nvidia"), ("AMD64", None, "linux-nvidia"), ("x86_64", "7.15.26333", "linux-amd"),
+    ("ARM64", None, None), ("aarch64", None, "linux-arm64-nvidia"), ("aarch64", "7.15.26333", None),
+])
+def test_linux_update_matches_cpu_and_gpu(monkeypatch, machine, hip, platform):
     import torch
 
     monkeypatch.setattr(updater, "is_frozen", lambda: True)
     monkeypatch.setattr(updater.sys, "platform", "linux")
-    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.version, "hip", hip)
     monkeypatch.setattr(updater.platform, "machine", lambda: machine)
     assert updater.install_platform() == platform
 
@@ -186,8 +189,8 @@ def _disk_full(*args, **kwargs):
 def test_staging_turns_a_broken_archive_or_a_full_disk_into_an_update_error(
     tmp_path, user_config_dir, monkeypatch, payload, archive_bytes, download, message
 ):
-    monkeypatch.setattr(updater, "install_root", lambda: tmp_path / "install")
-    monkeypatch.setattr("jasna.ltx.downloads.download_files", download)
+    monkeypatch.setattr(updater, "install_dir", lambda: tmp_path / "install")
+    monkeypatch.setattr("jasna.downloads.download_files", download)
     archive = updater.updates_dir() / payload["to"] / payload["zip"]["name"]
     if archive_bytes is not None:
         archive.parent.mkdir(parents=True)
@@ -263,6 +266,15 @@ def test_a_retry_restores_an_interrupted_update_before_applying_it_again(install
     assert _tree(folder / "backup") == {"jasna": b"old binary", "lib/a.so": b"old library", "old.dll": b"leftover"}
 
 
+def test_a_helper_started_to_outlive_jasna_applies_the_update(installed):
+    root, folder = installed
+    helper = updater.start_outliving_jasna(updater.helper_command(folder, root, _exited_pid(), None))
+    assert helper.wait(timeout=60) == 0
+    assert (folder / "result").read_text().strip() == "ok"
+    assert _tree(root) == {"jasna": b"new binary", "kept.txt": b"kept", "lib/a.so": b"new library",
+                           "lib/new.so": b"added"}
+
+
 @pytest.fixture
 def updates(user_config_dir):
     folder = updater.updates_dir()
@@ -306,6 +318,83 @@ def test_startup_cleanup_warns_about_a_stalled_update_and_a_failed_one_without_a
     stalled, failed = sorted(record.getMessage() for record in caplog.records)
     assert stalled.startswith("The update to Jasna 0.13.1 did not finish.")
     assert failed.startswith("The update to Jasna 0.13.2 failed and the previous version was kept (no log:")
+
+
+ATTEMPT = {"from": "0.13.0", "to": "0.13.1"}
+
+
+@pytest.mark.parametrize(("current", "result", "helper_may_run", "outcome"), [
+    ("0.13.0", None, False, updater.LastUpdate.FAILED),
+    ("0.13.0", "failed", False, updater.LastUpdate.FAILED),
+    ("0.13.0", "failed", True, updater.LastUpdate.FAILED),
+    ("0.13.0", None, True, updater.LastUpdate.RUNNING),
+    ("0.13.0", "ok", False, updater.LastUpdate.SETTLED),
+    ("0.13.1", None, False, updater.LastUpdate.SETTLED),
+    ("0.13.1", "ok", False, updater.LastUpdate.SETTLED),
+], ids=["helper-never-ran", "rolled-back", "rolled-back-just-now", "helper-at-work", "ok-result", "new-version",
+        "installed"])
+def test_how_the_last_update_ended(current, result, helper_may_run, outcome):
+    assert updater.last_update_outcome(ATTEMPT, current, result, helper_may_run) is outcome
+
+
+def start_a_helper_that_never_runs(monkeypatch, tmp_path) -> None:
+    """Jasna 0.13.0 stages 0.13.1 and starts its helper, which never runs."""
+    monkeypatch.setattr(updater, "__version__", "0.13.0")
+    monkeypatch.setattr(updater, "install_dir", lambda: tmp_path / "install")
+    monkeypatch.setattr(updater, "start_outliving_jasna", lambda command: None)
+    folder = updater.updates_dir() / "0.13.1"
+    folder.mkdir(parents=True)
+    updater.start_update_helper(folder, relaunch=False)
+
+
+def test_an_update_whose_helper_never_ran_is_reported_once_at_the_next_start(user_config_dir, monkeypatch, tmp_path):
+    start_a_helper_that_never_runs(monkeypatch, tmp_path)
+
+    assert updater.check_last_update() == "0.13.1"
+    assert updater.check_last_update() is None
+
+
+def test_an_installed_update_is_not_reported(user_config_dir, monkeypatch, tmp_path):
+    start_a_helper_that_never_runs(monkeypatch, tmp_path)
+    (updater.updates_dir() / "0.13.1/result").write_text("ok\n")
+
+    assert updater.check_last_update() is None
+    assert not (updater.updates_dir() / "0.13.1").exists()
+
+
+def test_the_new_version_does_not_report_the_update_that_installed_it(user_config_dir, monkeypatch, tmp_path):
+    start_a_helper_that_never_runs(monkeypatch, tmp_path)
+    monkeypatch.setattr(updater, "__version__", "0.13.1")
+
+    assert updater.check_last_update() is None
+    monkeypatch.setattr(updater, "__version__", "0.13.0")
+    assert updater.check_last_update() is None
+
+
+def test_an_update_whose_helper_is_still_at_work_is_judged_at_a_later_start(user_config_dir, monkeypatch, tmp_path):
+    start_a_helper_that_never_runs(monkeypatch, tmp_path)
+    log = updater.updates_dir() / "0.13.1/update.log"
+    log.write_text("updating\n")
+
+    assert updater.check_last_update() is None
+    os.utime(log, (0, 0))
+    assert updater.check_last_update() == "0.13.1"
+
+
+def test_cli_update_says_when_the_last_update_was_not_installed(user_config_dir, monkeypatch, tmp_path, capsys):
+    from jasna import cli_update, update_check
+
+    start_a_helper_that_never_runs(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli_update, "is_frozen", lambda: True)
+    monkeypatch.setattr(update_check, "fetch_latest_release", lambda: None)
+
+    with pytest.raises(SystemExit):
+        cli_update.run_update()
+
+    assert capsys.readouterr().err == (
+        f"The update to Jasna 0.13.1 could not be installed. Download it from "
+        f"{update_check.release_page_url('0.13.1')}\n"
+    )
 
 
 @pytest.mark.parametrize(("settings", "notice"), [

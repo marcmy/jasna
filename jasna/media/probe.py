@@ -5,7 +5,8 @@ import itertools
 import json
 import logging
 import subprocess
-from collections.abc import Iterator
+from collections import Counter
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import TYPE_CHECKING, Literal
@@ -31,8 +32,57 @@ _COMB_SAMPLE_WIDTH = 640
 _INTERLACED_MAX_HEIGHT = 1088
 
 
+# 8- and 10-bit 4:2:0, the layouts hardware decoding and smart rendering read; "" is a stream
+# whose pixel format ffprobe could not name.
+NATIVE_420_FORMATS = frozenset({"", "yuv420p", "yuvj420p", "nv12", "yuv420p10le", "p010le"})
+
+
 class UnsupportedVideoError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class ColorSpace:
+    """A YUV matrix Jasna converts: the name its RGB kernels use, the ffprobe names it reads
+    from, and the H.273 matrix, primaries and transfer codes an output of it is tagged with."""
+    name: str
+    ffprobe_names: frozenset[str]
+    matrix: int
+    primaries: int
+    transfer: int
+
+
+# Keyed by PyAV ``Colorspace`` member name.
+COLOR_SPACES = {
+    "ITU709": ColorSpace("bt709", frozenset({"bt709"}), 1, 1, 1),
+    "ITU601": ColorSpace("bt601", frozenset({"bt601", "bt470bg", "smpte170m"}), 6, 6, 6),
+    # bt2020nc matrix, bt2020 primaries, bt2020-10 transfer
+    "BT2020": ColorSpace("bt2020", frozenset({"bt2020", "bt2020nc", "bt2020_ncl"}), 9, 9, 14),
+}
+# RGB-coded video ("gbr") is converted to YUV by Jasna, so it takes the untagged default.
+_UNTAGGED_MATRICES = frozenset({"", "unknown", "gbr"})
+
+
+def color_space_of(color_space: AvColorspace) -> ColorSpace:
+    return COLOR_SPACES[color_space.name]
+
+
+def probed_color_space_name(ffprobe_name: str, width: int, height: int) -> str:
+    """The ``COLOR_SPACES`` key of a stream's ffprobe matrix name. Untagged video follows the
+    players' convention: BT.709 from 1280 wide or above 576 lines (HD), BT.601 below. So does a
+    matrix Jasna has no conversion for, with a warning."""
+    ffprobe_name = ffprobe_name.lower()
+    for key, color_space in COLOR_SPACES.items():
+        if ffprobe_name in color_space.ffprobe_names:
+            return key
+    default = "ITU709" if width >= 1280 or height > 576 else "ITU601"
+    if ffprobe_name not in _UNTAGGED_MATRICES:
+        logger.warning(
+            "Color space %r is not supported; reading the video as %s, so its colors can be slightly off",
+            ffprobe_name,
+            COLOR_SPACES[default].name,
+        )
+    return default
 
 
 @dataclass
@@ -65,6 +115,11 @@ class VideoMetadata:
     """Each field of the interlaced picture is a frame of its own (double-rate deinterlacing):
     ``time_base`` is half the file's, so ``start_pts``, the frame rates and ``num_frames`` count
     fields. The ``coded_*`` properties give the file's own values."""
+    constant_frame_ticks: int | None = None
+    """How long every frame lasts, in ``time_base`` ticks, when the container gives all frames
+    one duration and their timestamps keep to that pace (``constant_frame_ticks``); None on
+    variable-frame-rate video. Such a video is paced by that duration even where a frame's own
+    timestamp is off it."""
 
     @property
     def coded_time_base(self) -> Fraction:
@@ -83,6 +138,41 @@ class VideoMetadata:
         """Frames per second on average. On variable-frame-rate video ``video_fps`` (r_frame_rate)
         is only the timestamp grid and can be far above the rate frames arrive at."""
         return self.average_fps or self.video_fps
+
+
+# Packets read from the start of a video to tell whether every frame lasts the same time.
+_PACING_PROBE_PACKETS = 300
+# The last of those packets can precede frames shown before them (B-frames), so the highest
+# timestamps read have gaps that later packets fill.
+_PACING_REORDER_TAIL = 16
+# How far the frame duration may be from the frame rate's and from the timestamps' average
+# pace: this share of it, or the half tick a coarse time base rounds by.
+_PACING_RATE_TOLERANCE = 0.005
+# A timestamp this many frames off the even pace no longer belongs to it.
+PACING_MAX_FRAMES_OFF = 2
+
+
+def constant_frame_ticks(
+    packets: Sequence[tuple[int | None, int | None]], frame_ticks: Fraction
+) -> int | None:
+    """The ticks every frame lasts, from the ``(pts, duration)`` of a video's first packets and
+    one frame of its frame rate in ticks; None when its frames are not paced by one duration:
+    durations that differ by more than a tick of rounding or are not the frame rate's,
+    timestamps that run at another rate, or one more than ``PACING_MAX_FRAMES_OFF`` frames off
+    the even pace."""
+    if any(pts is None or not duration for pts, duration in packets):
+        return None
+    shown = sorted(pts for pts, _ in packets)[:-_PACING_REORDER_TAIL]
+    durations = Counter(duration for _, duration in packets)
+    if len(shown) < 2 or max(durations) - min(durations) > 1:
+        return None
+    ticks = durations.most_common(1)[0][0]
+    pace = (shown[-1] - shown[0]) / (len(shown) - 1)
+    close = max(0.5, ticks * _PACING_RATE_TOLERANCE)
+    if abs(frame_ticks - ticks) > close or abs(pace - ticks) > close:
+        return None
+    furthest = max(abs(pts - shown[0] - index * pace) for index, pts in enumerate(shown))
+    return ticks if furthest <= PACING_MAX_FRAMES_OFF * ticks else None
 
 
 def resolve_video_start_pts(stream_start_time: int | None, metadata_start_pts: int) -> int:
@@ -274,9 +364,17 @@ def combed_field_order(path: str, start_pts: int, time_base: Fraction, duration:
 
 def get_video_meta_data(path: str) -> VideoMetadata:
     from av.video.reformatter import Colorspace as AvColorspace, ColorRange as AvColorRange
-    json_output = _ffprobe_video_json(path, "-show_streams", "-show_format")
+    json_output = _ffprobe_video_json(
+        path, "-show_streams", "-show_format",
+        "-show_entries", "packet=stream_index,pts,duration", "-read_intervals", f"%+#{_PACING_PROBE_PACKETS}",
+    )
     json_video_stream = json_output["streams"][0]
     json_video_format = json_output["format"]
+    first_packets = [
+        (packet.get("pts"), packet.get("duration"))
+        for packet in json_output.get("packets", ())
+        if packet.get("stream_index") == json_video_stream["index"]
+    ]
 
     # avg_frame_rate is 0/0 when ffprobe cannot count the frames.
     avg_num, avg_den = (int(num) for num in json_video_stream['avg_frame_rate'].split("/"))
@@ -291,14 +389,10 @@ def get_video_meta_data(path: str) -> VideoMetadata:
         if range_name in {"pc", "jpeg", "full"}
         else AvColorRange.MPEG
     )
-    color_space_name = (json_video_stream.get("color_space") or "").lower()
-    if color_space_name in {"bt601", "bt470bg", "smpte170m"}:
-        color_space = AvColorspace.ITU601
-    elif color_space_name in {"bt2020", "bt2020nc", "bt2020_ncl"}:
-        color_space = AvColorspace.BT2020
-    else:
-        color_space = AvColorspace.ITU709
-
+    width, height = int(json_video_stream["width"]), int(json_video_stream["height"])
+    color_space = AvColorspace[
+        probed_color_space_name(json_video_stream.get("color_space") or "", width, height)
+    ]
 
     num_frames = int(json_video_stream.get('nb_frames', 0))
     if num_frames == 0:
@@ -312,8 +406,8 @@ def get_video_meta_data(path: str) -> VideoMetadata:
 
     metadata = VideoMetadata(
         video_file=path,
-        video_height=int(json_video_stream['height']),
-        video_width=int(json_video_stream['width']),
+        video_height=height,
+        video_width=width,
         video_fps=fps,
         average_fps=average_fps,
         video_fps_exact=fps_exact,
@@ -334,6 +428,7 @@ def get_video_meta_data(path: str) -> VideoMetadata:
         stereo_layout=stereo_layout,
         spherical_projection=spherical_projection,
         video_bitrate=parse_video_bitrate(json_video_stream, json_video_format),
+        constant_frame_ticks=constant_frame_ticks(first_packets, 1 / (fps_exact * time_base)),
     )
     return metadata
 

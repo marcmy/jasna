@@ -9,18 +9,18 @@ from jasna.session_config import SessionConfig
 def ensure_ltx_model(config: SessionConfig, segments) -> None:
     """Offer to download the selected LTX model when the job needs it and it is missing.
     Without a terminal to ask in, fail with what to download instead of waiting."""
-    from jasna.ltx.downloads import download_files, download_size_text, ltx_sources, mirror_preferred
+    from jasna.downloads import download_files, download_size_text, mirror_preferred
+    from jasna.ltx.downloads import ltx_sources
     from jasna.ltx.model_files import LTX_TRIAL_NOTICE, missing_downloads
 
     from jasna.segments import job_models
 
     if "ltx" not in job_models(config.restoration_model_name, segments):
         return
-    from jasna.accelerator import supports_nvfp4
-    from jasna.session_factory import LTX_FAST_NEEDS_BLACKWELL
+    from jasna.session_factory import ltx_unavailable_reason
 
-    if config.ltx_fast and not supports_nvfp4(config.device):
-        sys.exit(f"Error: {LTX_FAST_NEEDS_BLACKWELL}")
+    if (reason := ltx_unavailable_reason(config.device, fast=config.ltx_fast)) is not None:
+        sys.exit(f"Error: {reason}")
     if config.ltx_trial:
         print(LTX_TRIAL_NOTICE)
         return

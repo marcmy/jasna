@@ -9,27 +9,24 @@ Jasna does not ship or host any of it: the CLI offers to download the upstream r
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import shutil
-import ssl
 import struct
 import subprocess
 import sys
 import threading
-import urllib.request
 import zipfile
 from collections import deque
 from collections.abc import Callable
 from pathlib import Path
-
-import certifi
 
 import cv2
 import numpy as np
 import torch
 from torch.nn import functional as F
 
+from jasna.accelerator import RTX_30_CAPABILITY, RTX_40_CAPABILITY, is_nvidia_device
+from jasna.downloads import DownloadableFile, download_files
 from jasna.engine_paths import model_weights_dir
 from jasna.os_utils import atomic_write
 from jasna.upscale import Size, finish_frame
@@ -64,9 +61,6 @@ _TRUNCATED_STREAM_EXIT = 7
 _FLOW_WIDTH = 640
 _SCENE_CUT_DIFFERENCE = 0.24
 _LOG_LINES = 200
-# The bundled DLSS 5 runtime is a cross-generation build: RTX 50 and 40 run it, RTX 30 runs it slowly.
-_RTX_30 = (8, 6)
-_RTX_40 = (8, 9)
 
 logger = logging.getLogger(__name__)
 
@@ -80,11 +74,9 @@ def missing_runtime_files(runtime_dir: Path) -> list[str]:
 
 
 def dlss5_unavailable_reason(device: torch.device, runtime_dir: Path) -> str | None:
-    from jasna.accelerator import is_nvidia_device
-
     if sys.platform != "win32":
         return DLSS5_NEEDS_WINDOWS
-    if not is_nvidia_device(device) or torch.cuda.get_device_capability(device) < _RTX_30:
+    if not is_nvidia_device(device) or torch.cuda.get_device_capability(device) < RTX_30_CAPABILITY:
         return "DLSS 5 upscaling needs an NVIDIA RTX 30-series or newer GPU"
     missing = missing_runtime_files(runtime_dir)
     if missing:
@@ -103,20 +95,17 @@ def extract_dlss5_runtime(release: Path, runtime_dir: Path) -> None:
 
 def download_dlss5_runtime(runtime_dir: Path, progress_callback: Callable[[int, int], None]) -> None:
     """Download the DLSS 5 Visual Enhancer release, check its sha256 and extract the runtime."""
-    runtime_dir.mkdir(parents=True, exist_ok=True)
-    release = runtime_dir / "release.zip.part"
-    digest = hashlib.sha256()
-    received = 0
-    context = ssl.create_default_context(cafile=certifi.where())
-    with urllib.request.urlopen(DLSS5_RELEASE_URL, timeout=30, context=context) as response, release.open("wb") as out:
-        while chunk := response.read(1 << 22):
-            out.write(chunk)
-            digest.update(chunk)
-            received += len(chunk)
-            progress_callback(received, DLSS5_RELEASE_SIZE)
+    source, _, name = DLSS5_RELEASE_URL.rpartition("/")
+    release_file = DownloadableFile(name, DLSS5_RELEASE_SIZE, DLSS5_RELEASE_SHA256)
+    download_files(
+        runtime_dir,
+        [release_file],
+        progress_callback,
+        sources=(source,),
+        manual_step=f"extract the files of its {_RELEASE_RUNTIME_FOLDER} folder into {runtime_dir}",
+    )
+    release = runtime_dir / name
     try:
-        if digest.hexdigest() != DLSS5_RELEASE_SHA256:
-            raise RuntimeError(f"The DLSS 5 download from {DLSS5_RELEASE_URL} does not match the expected release")
         extract_dlss5_runtime(release, runtime_dir)
     finally:
         release.unlink()
@@ -188,7 +177,8 @@ class Dlss5FrameUpscaler:
         strength: float,
         runtime_dir: Path,
     ) -> None:
-        if torch.cuda.get_device_capability(device) < _RTX_40:
+        # The bundled runtime is a cross-generation build: RTX 50 and 40 run it, RTX 30 runs it slowly.
+        if torch.cuda.get_device_capability(device) < RTX_40_CAPABILITY:
             logger.warning("DLSS 5 on an RTX 30-series GPU is experimental and can be very slow")
         self._device = device
         self._output_size = output_size

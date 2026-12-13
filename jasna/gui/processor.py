@@ -10,11 +10,11 @@ from dataclasses import dataclass, replace
 from typing import Callable
 
 from jasna.job_resume import ResumeMismatchError, resume_directories, run_with_resume_prompt
-from jasna.license_api import LicenseCheckStopped
+from jasna.license_api import InstalledFileBlocked, LicenseCheckStopped
 from jasna.gui.job_history import add_to_history, entry_from_job
 from jasna.gui.job_log import JobLog, job_log_path
 from jasna.gui.job_queue import JobQueue
-from jasna.gui.locales import t
+from jasna.locales import t
 from jasna.gui.models import DEFAULT_OUTPUT_PATTERN, JobItem, JobProcessingSnapshot, JobStatus, AppSettings, job_settings
 from jasna.gui.video_session import (
     GUI_DEVICE,
@@ -22,6 +22,7 @@ from jasna.gui.video_session import (
     build_image_session,
     build_video_session,
     image_session_key,
+    next_video_keeps_ltx_worker,
     release_session_memory,
     restorer_session_key,
     video_session_config,
@@ -29,17 +30,19 @@ from jasna.gui.video_session import (
 from jasna.media.probe import UnsupportedVideoError
 from jasna.media import media_files
 from jasna.media.media_files import folder_output_path, unique_path
+from jasna.os_utils import keep_system_awake
 from jasna.post_export_action import uses_log_placeholder
 from jasna.progressbar import StageProgress
 from jasna.session_config import SessionConfig
 from jasna.system_report import log_system_summary
+from jasna.segment_job import NoMosaics, SegmentJob, WholeVideo, plan_segment_job, splice_source
+from jasna.segments import SegmentRange
 from jasna.session_factory import (
     ImageSession,
     RestorationSession,
     build_job_pipeline,
+    find_mosaic_segments,
     find_resume_output,
-    plan_segment_job,
-    splice_source,
 )
 
 logger = logging.getLogger(__name__)
@@ -74,6 +77,10 @@ class ProgressGate:
         self._last_time = now
         self._last_stage = name
         return True
+
+
+FIND_SEGMENTS_STAGE = "find_segments"
+"""The stage of a scan for the scenes with mosaics (``ltx_stage_find_segments``)."""
 
 
 class ProcessingStopped(Exception):
@@ -112,11 +119,13 @@ class Processor:
         on_log: Callable[[str, str], None],
         on_complete: Callable[[bool], None],
         on_resume_conflict: Callable[[Path], Future[bool]],
+        on_segments_found: Callable[[JobItem, tuple[SegmentRange, ...]], None],
     ):
         self._on_progress = on_progress
         self._on_log = on_log
         self._on_complete = on_complete
         self._on_resume_conflict = on_resume_conflict
+        self._on_segments_found = on_segments_found
         
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
@@ -191,18 +200,19 @@ class Processor:
         self._log("INFO", "Processing started")
         log_system_summary()
 
-        try:
-            while not self._stop_event.is_set():
-                job = self._jobs.next_pending()
-                if job is None:
-                    break
+        with keep_system_awake():
+            try:
+                while not self._stop_event.is_set():
+                    job = self._jobs.next_pending()
+                    if job is None:
+                        break
 
-                self._process_job(job)
-                if job.status is JobStatus.PENDING or self._license_stopped:
-                    break  # stopped mid-job it stays queued; a failed license check fails every later job too
-        finally:
-            self._close_image_session()
-            self._close_video_session()
+                    self._process_job(job)
+                    if job.status is JobStatus.PENDING or self._license_stopped:
+                        break  # stopped mid-job it stays queued; a failed license check fails every later job too
+            finally:
+                self._close_image_session()
+                self._close_video_session()
 
         queue_finished = not self._stop_event.is_set() and not self._license_stopped
         if queue_finished:
@@ -228,7 +238,7 @@ class Processor:
         self._end_job(job, ending)
 
         try:
-            release_session_memory("cuda:0")
+            release_session_memory(GUI_DEVICE)
         except Exception:
             logger.warning("Torch cleanup failed after job", exc_info=True)
 
@@ -322,10 +332,24 @@ class Processor:
             if is_image:
                 self._close_video_session()
             else:
+                from jasna.media.video_encoder import log_cpu_fallback
+
                 self._close_image_session()
+                if config is None:
+                    config = job_config(settings)
+                log_cpu_fallback(
+                    settings.encoder_custom_args,
+                    codec=settings.codec,
+                    choice=settings.video_encoder,
+                    device=GUI_DEVICE,
+                )
+                if config.auto_segments and not segments:
+                    found = self._find_mosaic_segments(job, input_path, output_path, settings, config)
+                    if isinstance(found, NoMosaics):
+                        self._log("INFO", f"Skipped {job.filename}: no mosaics found")
+                        return ProgressUpdate(job_id=job.id, status=JobStatus.SKIPPED, message=t("job_no_mosaics"))
+                    segments = () if isinstance(found, WholeVideo) else found
             job.unfinished_output = output_path
-            if not is_image and config is None:
-                config = job_config(settings)
             self._run_pipeline(job, input_path, output_path, segments=segments, settings=settings, config=config)
             if not is_image:
                 self._run_post_export_video_command(input_path, output_path, settings.post_export_video_command)
@@ -352,6 +376,11 @@ class Processor:
                 message=t(f"license_problem_{e.code}"),
                 license_problem=e.code,
             )
+
+        except InstalledFileBlocked as e:
+            message = t("ltx_file_blocked", path=e.path)
+            self._log("WARNING", f"{job.filename}: {message}")
+            return ProgressUpdate(job_id=job.id, status=JobStatus.ERROR, message=message)
 
         except UnsupportedVideoError as e:
             e.__traceback__ = None
@@ -394,7 +423,7 @@ class Processor:
         input_path: Path,
         output_path: Path,
         *,
-        segments: tuple,
+        segments: tuple[SegmentRange, ...] | SegmentJob,
         settings: AppSettings,
         config: SessionConfig | None,
     ):
@@ -415,6 +444,36 @@ class Processor:
             return session
 
         return self._video_sessions.get(settings, build)
+
+    def _find_mosaic_segments(
+        self, job: JobItem, input_path: Path, output_path: Path, settings: AppSettings, config: SessionConfig
+    ) -> SegmentJob | WholeVideo | NoMosaics:
+        """Scan a video without ranges of its own for its scenes with mosaics and keep them on the
+        job and its row. Reuse the scan's keyframe index and plan for this run."""
+        from jasna.gui.validation import job_is_resumable
+
+        session = self._ensure_video_session(settings)
+        gate = ProgressGate(0.1)
+
+        def on_progress(fraction: float, seconds_left: float) -> None:
+            if self._stop_event.is_set():
+                raise ProcessingStopped("Processing stopped")
+            stage = StageProgress(FIND_SEGMENTS_STAGE, 1, 1, fraction, seconds_left)
+            if gate.admits(time.monotonic(), stage) or fraction >= 1.0:
+                self._progress(ProgressUpdate(job_id=job.id, status=JobStatus.PROCESSING, stage=stage))
+
+        on_progress(0.0, 0.0)
+        found = find_mosaic_segments(config, session, input_path, output_path, on_progress=on_progress)
+        if isinstance(found, NoMosaics):
+            return found
+        if isinstance(found, WholeVideo):
+            resumable = job_is_resumable(job, replace(settings, auto_segments=False))
+            self._progress(ProgressUpdate(job_id=job.id, status=JobStatus.PROCESSING, resumable=resumable))
+            return found
+        segments = found.splice_plan.segments
+        job.set_found_segments(segments)
+        self._on_segments_found(job, segments)
+        return found
 
     def _run_video_job(self, job: JobItem, input_path, output_path, *, segments, settings, config):
         def replaces_outdated_progress(error: ResumeMismatchError) -> bool:
@@ -461,16 +520,17 @@ class Processor:
         input_path: Path,
         output_path: Path,
         *,
-        segments: tuple,
+        segments: tuple[SegmentRange, ...] | SegmentJob,
         settings: AppSettings,
         config: SessionConfig,
     ):
         if self._stop_event.is_set():
             raise ProcessingStopped("Processing stopped")
-        segment_job = (
-            plan_segment_job(config, input_path, splice_source(config, input_path, output_path), segments)
-            if segments else None
-        )
+        segment_job = None
+        if isinstance(segments, SegmentJob):
+            segment_job = segments
+        elif segments:
+            segment_job = plan_segment_job(config, input_path, splice_source(config, input_path, output_path), segments)
         s = self._ensure_video_session(settings)
         if self._stop_event.is_set():
             raise ProcessingStopped("Processing stopped")
@@ -500,7 +560,9 @@ class Processor:
         pipeline = None
         try:
             pipeline = build_job_pipeline(
-                config, s, input_path, output_path, segment_job, progress_callback=progress_callback
+                config, s, input_path, output_path, segment_job, progress_callback=progress_callback,
+                keeps_ltx_worker=lambda: self._next_job_keeps_ltx_worker(settings),
+                streaming=False,
             )
             self._current_pipeline = pipeline
             if self._stop_event.is_set():
@@ -510,6 +572,13 @@ class Processor:
                 raise ProcessingStopped("Processing stopped")
         finally:
             self._current_pipeline = None
+
+    def _next_job_keeps_ltx_worker(self, settings: AppSettings) -> bool:
+        next_job = self._jobs.next_pending()
+        if next_job is None or self._stop_event.is_set() or media_files.is_image(next_job.path):
+            return False
+        _, next_settings = job_settings(self._settings, next_job.preset, self._presets.get)
+        return next_video_keeps_ltx_worker(settings, next_settings)
 
     def _close_video_session(self):
         if self._video_sessions.session is None:

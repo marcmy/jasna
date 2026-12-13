@@ -3,10 +3,9 @@ from __future__ import annotations
 
 import argparse
 import logging
-from importlib.util import find_spec
-
 from jasna import nvidia_gpus
-from jasna.user_settings import read_settings
+from jasna.rocm_bootstrap import is_rocm_build
+from jasna.user_settings import read_settings, setting
 
 logger = logging.getLogger(__name__)
 
@@ -18,7 +17,7 @@ def limit_cuda_to_chosen_gpu() -> str | None:
     """Show CUDA only the graphics card picked in Options, so everything Jasna runs uses it as cuda:0.
     Must run before CUDA starts. Returns why that card can't be used (gone, or left out of the user's
     ``CUDA_VISIBLE_DEVICES``), with CUDA left as it is."""
-    chosen = read_settings().get(GPU_SETTING, AUTOMATIC_GPU)
+    chosen = setting(read_settings(), GPU_SETTING, AUTOMATIC_GPU)
     if chosen == AUTOMATIC_GPU:
         return None
     try:
@@ -45,7 +44,7 @@ def limit_cuda_at_launch(argv: list[str], *, cli: bool) -> None:
     """Apply the launch's GPU choice before anything starts CUDA: release builds start it while their runtime
     initializes, before the GUI or CLI set it up. The GUI and CLI apply it again later (a no-op then) and report a
     card that can't be used. AMD builds pick their adapters in ``rocm_bootstrap``."""
-    if find_spec("_rocm_sdk_core") is not None:
+    if is_rocm_build():
         return
     if cli:
         index = cli_device_index(argv[1:])

@@ -19,7 +19,10 @@ from jasna.gui.settings_sections.restoration_model import RestorationModelSectio
 from jasna.gui.settings_sections.secondary import SecondarySection
 from jasna.gui.settings_sections.widgets import ValueOptionMenu
 from jasna.gui import ltx_models as ltx_models_module
-from factories import ltx_models, pick
+from jasna.gui.ltx_models import ltx_model_option
+from jasna.ltx.model_files import LTX_MODELS, bundle_names
+from jasna.session_config import LTX_DEFAULT_MODEL
+from factories import gui_session_config, ltx_models, pick
 
 pytestmark = pytest.mark.usefixtures("nvidia_vendor")
 
@@ -92,6 +95,7 @@ _NON_DEFAULT_SETTINGS = AppSettings(
     codec="av1",
     encoder_cq=40,
     encoder_custom_args="preset=p5",
+    split_encode=True,
     sharpen_strength=0.35,
     lut_path="/luts/a.cube",
     retarget_high_fps="on",
@@ -115,6 +119,7 @@ _NON_DEFAULT_SETTINGS = AppSettings(
         replace(
             AppSettings(),
             restoration_model="ltx",
+            auto_segments=True,
             ltx_seed=99,
             ltx_large_canvas=True,
             ltx_overlap=33,
@@ -131,8 +136,8 @@ _NON_DEFAULT_SETTINGS = AppSettings(
     ],
     ids=["standard", "ltx", "none"],
 )
-def test_settings_round_trip_through_panel(panel_factory, settings, monkeypatch) -> None:
-    # LTX choices outside the installed files stay selectable where models can be downloaded.
+def test_settings_round_trip_through_panel(panel_factory, monkeypatch, settings) -> None:
+    # The LTX VAE choices are not installed, so they must be downloadable to stay selectable.
     monkeypatch.setattr(ltx_models_module, "protection_available", lambda: True)
     panel = panel_factory()
 
@@ -382,6 +387,33 @@ def test_temporal_filter_sliders_stay_below_max_clip_size(_processing_section_pa
     assert [(slider.cget("to"), slider.get()) for slider in sliders] == [(10, 9), (10, 9)]
 
 
+@pytest.mark.parametrize("set_clip_size", [
+    lambda panel, processing: (_widget(panel, "max_clip_size").set(10), processing._on_max_clip_size_slider(10)),
+    lambda panel, _processing: _apply(panel, replace(AppSettings(), max_clip_size=10)),
+])
+def test_a_clip_size_of_ten_shortens_the_overlap_so_jobs_still_run(_processing_section_panel, set_clip_size) -> None:
+    panel, processing = _processing_section_panel
+
+    set_clip_size(panel, processing)
+
+    config = gui_session_config(panel.get_settings())
+    assert (config.max_clip_size, config.temporal_overlap) == (10, 4)
+    assert _widget(panel, "temporal_overlap_val").cget("text") == "4"
+
+
+def test_a_preset_loaded_after_a_short_clip_preset_keeps_its_own_values(_processing_section_panel) -> None:
+    panel, _processing = _processing_section_panel
+    _apply(panel, replace(AppSettings(), max_clip_size=10))
+
+    _apply(panel, replace(
+        AppSettings(), max_clip_size=90, temporal_overlap=20, max_detection_gap=10, min_detection_duration=10
+    ))
+
+    settings = panel.get_settings()
+    assert (settings.temporal_overlap, settings.max_detection_gap, settings.min_detection_duration) == (20, 10, 10)
+    assert _widget(panel, "temporal_overlap_val").cget("text") == "20"
+
+
 def test_only_queue_wide_post_export_action_stays_editable_while_processing(panel_factory) -> None:
     panel = panel_factory()
 
@@ -409,6 +441,16 @@ def _select_ltx(panel) -> None:
     panel._model_section._cards["ltx"].radio.invoke()
 
 
+def test_ltx_keeps_the_scene_cut_switch(panel_factory) -> None:
+    panel = panel_factory(True)
+    panel.set_view("expert")
+
+    _select_ltx(panel)
+    _widget(panel, "ltx_auto_split")._toggle()  # on by default, and it shows BasicVSR++ settings
+
+    assert _shown(_widget(panel, "scene_detection").master.master)
+
+
 def test_ltx_hides_standard_only_settings_and_restores_them(panel_factory) -> None:
     panel = panel_factory(True)
     panel.set_view("expert")
@@ -419,6 +461,7 @@ def test_ltx_hides_standard_only_settings_and_restores_them(panel_factory) -> No
     assert _shown(processing) and _shown(clip_row) and _shown(overlap_row)
 
     _select_ltx(panel)
+    _widget(panel, "ltx_auto_split")._toggle()  # on by default, and it shows BasicVSR++ settings
 
     assert panel.get_settings().restoration_model == "ltx"
     assert _shown(processing) and _shown(_widget(panel, "fp16_mode").master)
@@ -510,7 +553,7 @@ def test_amd_secondary_choices_and_busy_state(panel_factory, monkeypatch, tmp_pa
 
 
 def test_amd_offers_only_the_decoders_it_can_use_and_drops_vali(panel_factory) -> None:
-    from jasna.gui.locales import t
+    from jasna.locales import t
 
     panel = panel_factory()
     _apply(panel, replace(AppSettings(), decode_backend="vali"))
@@ -554,7 +597,7 @@ def test_gpu_support_disables_ltx_and_shows_fast_mode_on_blackwell(panel_factory
 
 @pytest.mark.parametrize("downloadable", [True, False])
 def test_amd_without_source_models_offers_downloads_or_a_locked_trial(panel_factory, monkeypatch, downloadable) -> None:
-    from jasna.gui.locales import t
+    from jasna.locales import t
 
     monkeypatch.setattr(ltx_models_module, "protection_available", lambda: downloadable)
     panel = panel_factory(False)
@@ -668,15 +711,20 @@ def test_simple_view_keeps_the_ltx_model_choice_and_hides_its_tuning(panel_facto
     assert _shown(_widget(panel, "ltx_seed").master)
 
 
-@pytest.mark.parametrize(("view", "shown"), [("simple", False), ("advanced", True), ("expert", True)])
-def test_previous_ltx_models_switch_is_an_advanced_row_kept_while_hidden(panel_factory, view, shown) -> None:
-    panel = panel_factory(True)
-    _apply(panel, replace(AppSettings(), restoration_model="ltx", ltx_previous_models=True))
+@pytest.mark.parametrize(
+    ("entry", "model", "previous"),
+    [("distilled2_v1", "distilled2", True), ("distilled4", "distilled4", False), ("undistilled", "undistilled", False)],
+)
+def test_the_ltx_model_menu_picks_a_model_and_its_release(panel_factory, entry, model, previous) -> None:
+    panel = panel_factory(False)
+    _apply(panel, replace(AppSettings(), restoration_model="ltx", ltx_model="distilled4", ltx_previous_models=True))
 
-    panel.set_view(view)
+    pick(_widget(panel, "ltx_model"), entry)
 
-    assert _shown(_widget(panel, "ltx_previous_models").master) is shown
-    assert panel.get_settings().ltx_previous_models is True
+    settings = panel.get_settings()
+    assert (settings.ltx_model, settings.ltx_previous_models) == (model, previous)
+    missing = panel._model_section._ltx_models.state.missing[(model, False)]
+    assert missing[0].name.removesuffix(".enc") == bundle_names(model, fast=False, previous=previous)[0]
 
 
 @pytest.mark.parametrize(
@@ -711,7 +759,7 @@ def test_simple_view_shows_restored_areas_with_the_tvai_path(panel_factory) -> N
 
 
 def _offered_tabs(panel) -> list[str]:
-    from jasna.gui.locales import t
+    from jasna.locales import t
 
     labels = list(panel._tab_bar.cget("values"))
     return [tab for tab in ("model", "detection", "upscale", "output", "images") if t(f"tab_{tab}") in labels]
@@ -754,6 +802,18 @@ def test_without_a_restoration_model_only_whole_video_settings_show(panel_factor
     assert _shown(_widget(panel, "deinterlace").master)
 
 
+@pytest.mark.parametrize(("model", "shown"), [("basicvsrpp", True), ("ltx", True), ("none", False)])
+def test_the_switch_for_scenes_with_mosaics_shows_in_the_simple_view_only_with_a_restoration_model(
+    panel_factory, model, shown
+) -> None:
+    panel = panel_factory()
+    panel.set_view("simple")
+
+    panel._model_section._cards[model].radio.invoke()
+
+    assert _shown(_widget(panel, "auto_segments").master) is shown
+
+
 def test_the_settings_view_is_remembered(panel_factory) -> None:
     assert "detection" not in _offered_tabs(panel_factory())
 
@@ -762,24 +822,48 @@ def test_the_settings_view_is_remembered(panel_factory) -> None:
     assert "detection" in _offered_tabs(panel_factory())
 
 
+_STANDARD, _GOOD = ("distilled2", False), ("distilled4", False)
+_STANDARD_V1, _GOOD_V1 = ("distilled2", True), ("distilled4", True)
+_BASIC_V1, _HIGH_V1, _TOP_V1 = ("distilled1", False), ("distilled", False), ("undistilled", False)
+
+
 @pytest.mark.parametrize(
     ("view", "chosen", "offered"),
     [
-        ("simple", "distilled2", ["distilled2", "distilled4", "distilled"]),
-        ("simple", "undistilled", ["distilled2", "distilled4", "distilled", "undistilled"]),
-        ("advanced", "distilled2", ["distilled1", "distilled2", "distilled4", "distilled", "undistilled"]),
+        ("simple", _STANDARD, [_STANDARD, _GOOD]),
+        ("simple", _TOP_V1, [_STANDARD, _GOOD, _TOP_V1]),
+        ("simple", _STANDARD_V1, [_STANDARD, _GOOD, _STANDARD_V1]),
+        ("advanced", _STANDARD, [_STANDARD, _GOOD, _BASIC_V1]),
+        ("advanced", _GOOD_V1, [_STANDARD, _GOOD, _BASIC_V1, _GOOD_V1]),
+        ("expert", _STANDARD, [_STANDARD, _GOOD, _BASIC_V1, _STANDARD_V1, _GOOD_V1, _HIGH_V1, _TOP_V1]),
     ],
 )
-def test_simple_view_offers_three_ltx_models_and_keeps_another_chosen_one(panel_factory, view, chosen, offered) -> None:
-    from jasna.gui.locales import t
-
+def test_each_view_offers_its_ltx_models_and_keeps_the_chosen_one(panel_factory, view, chosen, offered) -> None:
     panel = panel_factory(True)
     panel.set_view(view)
 
-    _apply(panel, AppSettings(restoration_model="ltx", ltx_model=chosen))
+    _apply(panel, AppSettings(restoration_model="ltx", ltx_model=chosen[0], ltx_previous_models=chosen[1]))
 
-    assert _widget(panel, "ltx_model").cget("values") == [t(f"ltx_model_{model}") for model in offered]
-    assert panel.get_settings().ltx_model == chosen
+    assert _widget(panel, "ltx_model").cget("values") == [ltx_model_option(*entry) for entry in offered]
+    settings = panel.get_settings()
+    assert (settings.ltx_model, settings.ltx_previous_models) == chosen
+
+
+def test_the_expert_view_offers_every_ltx_model_release_once() -> None:
+    from jasna.gui.ltx_models import ltx_entry, ltx_entry_choice
+    from jasna.gui.settings_sections.restoration_model import offered_ltx_entries
+
+    def transformer(model: str, previous: bool) -> str:
+        return bundle_names(model, fast=False, previous=previous)[0]
+
+    every_release = {transformer(model, previous) for model in LTX_MODELS for previous in (False, True)}
+    offered = offered_ltx_entries("expert", ltx_entry(LTX_DEFAULT_MODEL, False))
+
+    assert len(offered) == len(every_release)
+    assert {transformer(*ltx_entry_choice(entry)) for entry in offered} == every_release
+    for model in LTX_MODELS:
+        for previous in (False, True):
+            assert transformer(*ltx_entry_choice(ltx_entry(model, previous))) == transformer(model, previous)
 
 
 @pytest.mark.parametrize(
@@ -787,7 +871,7 @@ def test_simple_view_offers_three_ltx_models_and_keeps_another_chosen_one(panel_
     [("advanced", ["none", "shutdown"]), ("expert", ["none", "shutdown", "command"])],
 )
 def test_running_a_command_after_the_queue_is_an_expert_choice(panel_factory, view, offered) -> None:
-    from jasna.gui.locales import t
+    from jasna.locales import t
 
     panel = panel_factory()
     panel.set_view(view)
@@ -833,6 +917,7 @@ def test_finishing_a_run_keeps_locked_settings_locked(panel_factory, monkeypatch
     monkeypatch.setattr("jasna.restorer.sd15_download.bundle_present", lambda _directory: True)
     panel = panel_factory()
     panel.set_gpu_support(vendor=AcceleratorVendor.NVIDIA, blackwell=False, frame_generation=False)
+    _widget(panel, "ltx_auto_split")._toggle()  # off locks its percent
 
     panel.set_enabled(False)
     panel.set_enabled(True)
@@ -877,7 +962,7 @@ _USER_CHANGES = {
 
 @pytest.mark.parametrize("change", _USER_CHANGES)
 def test_every_setting_the_user_changes_marks_the_preset_modified(panel_factory, change) -> None:
-    from jasna.gui.locales import t
+    from jasna.locales import t
 
     panel = panel_factory()
 

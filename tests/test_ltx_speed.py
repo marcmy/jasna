@@ -1,22 +1,29 @@
 import json
 
 import pytest
+import torch
 
 from jasna import __version__
 from jasna.ltx import speed
 from jasna.ltx.model_files import LtxModelFiles
+from factories import gui_session_config
 
 
-def test_profile_key_changes_with_the_version_gpu_transformer_and_decode_budget(monkeypatch):
-    base = speed.profile_key("RTX 5090", "m.safetensors", "segment")
+VAES = ("full", "full")
+
+
+def test_profile_key_changes_with_the_version_gpu_model_files_and_decode_budget(monkeypatch):
+    base = speed.profile_key("RTX 5090", "m.safetensors", VAES, "segment")
     others = {
-        speed.profile_key("RTX 4090", "m.safetensors", "segment"),
-        speed.profile_key("RTX 5090", "n.safetensors", "segment"),
-        speed.profile_key("RTX 5090", "m.safetensors", "frame"),
+        speed.profile_key("RTX 4090", "m.safetensors", VAES, "segment"),
+        speed.profile_key("RTX 5090", "n.safetensors", VAES, "segment"),
+        speed.profile_key("RTX 5090", "m.safetensors", ("half", "full"), "segment"),
+        speed.profile_key("RTX 5090", "m.safetensors", ("full", "max"), "segment"),
+        speed.profile_key("RTX 5090", "m.safetensors", VAES, "frame"),
     }
     monkeypatch.setattr(speed, "__version__", f"{__version__}-next")
-    others.add(speed.profile_key("RTX 5090", "m.safetensors", "segment"))
-    assert len(others) == 4 and base not in others
+    others.add(speed.profile_key("RTX 5090", "m.safetensors", VAES, "segment"))
+    assert len(others) == 6 and base not in others
 
 
 def test_a_trial_shares_the_key_of_the_model_it_stands_in_for(tmp_path):
@@ -84,20 +91,83 @@ def test_a_short_window_counts_its_share_of_a_full_window_and_each_lengths_first
     assert speed.learned_rates({"encode": encode}, work, known={})["encode/window512"] == 2.0
 
 
+def _encode_with_cold_windows(*cold: tuple[int, float]) -> speed.PassTiming:
+    """An encode pass that starts with a 121-frame window, meets each ``(frames, seconds)`` of
+    ``cold`` as a length's first window, and encodes one full window in 2 s once warm."""
+    windows = [(512, 121, 9.0), (512, 121, 2.0)]
+    for frames, seconds in cold:
+        windows.append((512, frames, seconds))
+    return speed.PassTiming(seconds=60.0, warm_seconds=20.0, warm_frames=50, windows=windows)
+
+
+def _graph_loads(timing: speed.PassTiming, known: dict[str, float]) -> dict[str, float]:
+    rates = speed.learned_rates({"encode": timing}, WORK, known)
+    return {name: seconds for name, seconds in rates.items() if name.startswith("encode/graph")}
+
+
+def test_a_window_length_met_for_the_first_time_compiles_and_is_only_noted():
+    loads = _graph_loads(_encode_with_cold_windows((65, 40.0)), known={})
+
+    assert loads == {"encode/graph512x121": 0.0, "encode/graph512x65": 0.0}
+
+
+def test_a_window_length_met_again_times_its_graph_load_beyond_its_warm_encode():
+    known = {"encode/graph512x121": 0.0, "encode/graph512x65": 0.0}
+
+    loads = _graph_loads(_encode_with_cold_windows((65, 8.0)), known)
+
+    assert loads == {"encode/graph512x65": pytest.approx(8.0 - 2.0 * 9 / 16)}
+
+
+def test_a_graph_still_loaded_from_the_last_video_is_not_timed_as_a_load():
+    known = {"encode/graph512x121": 0.0, "encode/graph512x65": 3.0}
+
+    loads = _graph_loads(_encode_with_cold_windows((65, 2.0 * 9 / 16 + 0.01)), known)
+
+    assert loads == {}
+
+
+@pytest.mark.parametrize(
+    ("rates", "seconds"),
+    [
+        pytest.param({"encode/window512": 2.0}, speed.ENCODER_GRAPH_SECONDS, id="none timed yet"),
+        pytest.param({"encode/graph512x65": 0.0}, speed.ENCODER_GRAPH_SECONDS, id="lengths only noted"),
+        pytest.param({"encode/graph512x65": 9.0, "encode/graph512x121": 7.0, "encode/graph768x9": 0.0}, 7.0, id="the shortest timed load"),
+    ],
+)
+def test_an_encoder_graph_costs_the_shortest_load_this_pc_timed(rates, seconds):
+    assert speed.encoder_graph_seconds(rates) == seconds
+
+
 def test_a_track_of_several_steps_is_timed_without_its_first_step():
     timing = speed.PassTiming()
-    timing.add_track(512, 121, 3, [(2, 10.0), (2, 12.0), (2, 14.0)])
-    timing.add_track(768, 121, 3, [(2, 30.0)])
-    assert timing.windows == [(512, 121, pytest.approx(4.0 / 4 * 3))]
-    assert timing.steps == [(512, 121, 1.0), (512, 121, 1.0)]
+    timing.add_tracks(512, [121, 121], 3, [(2, 10.0), (2, 12.0), (2, 14.0)])
+    timing.add_tracks(768, [121, 121], 3, [(2, 30.0)])
+    assert timing.windows == [(512, 121, pytest.approx(4.0 / 4 * 3))] * 2
+    assert timing.steps == [(512, 121, 1.0)] * 4
+
+
+def test_windows_denoised_together_share_a_group_steps_time_by_their_work():
+    """A 9-frame window runs 2 of a full window's 16 latent frames, so it gets 2/18 of the step."""
+    timing = speed.PassTiming()
+    timing.add_tracks(512, [121, 9], 2, [(2, 5.0), (2, 14.0)])
+    assert timing.steps == [(512, 121, pytest.approx(8.0)), (512, 9, pytest.approx(1.0))]
+    assert timing.windows == [(512, 121, pytest.approx(16.0)), (512, 9, pytest.approx(2.0))]
+    assert speed.full_window_seconds([(frames, seconds) for _, frames, seconds in timing.windows]) == pytest.approx(16.0)
+
+
+def test_a_group_of_some_of_the_windows_is_timed_on_those_windows():
+    timing = speed.PassTiming()
+    timing.add_tracks(512, [121, 121, 121], 1, [(2, 4.0), (1, 5.0)])
+    assert timing.windows == [(512, 121, 2.0), (512, 121, 2.0), (512, 121, 1.0)]
 
 
 def test_a_one_step_model_learns_its_denoise_rate_from_its_only_step():
     """ltx-basic denoises each window in one step, so a track's first step is all of it (#748)."""
     seconds_per_window = 1.2
     denoise = speed.PassTiming(seconds=25.0)
-    denoise.add_track(512, 121, 1, [(2, 2 * seconds_per_window)])
-    denoise.add_track(512, 121, 1, [(2, 2 * seconds_per_window), (1, 3 * seconds_per_window)])
+    denoise.add_tracks(512, [121, 121], 1, [(2, 2 * seconds_per_window)])
+    denoise.add_tracks(512, [121, 121, 121], 1, [(2, 2 * seconds_per_window), (1, 3 * seconds_per_window)])
     planned = speed.Work(frames=500, megapixels=2.0, windows={512: 5}, crop_megapixels=50.0)
     rates = speed.learned_rates({"denoise": denoise}, planned, known={})
     video = speed.Work(frames=9000, megapixels=2.0, windows={512: 80}, crop_megapixels=900.0)
@@ -110,7 +180,7 @@ def test_a_one_step_model_learns_its_denoise_rate_from_its_only_step():
 
     assert variable == pytest.approx(80 * seconds_per_window)
     assert fixed == pytest.approx(25.0 - 5 * seconds_per_window)
-    assert denoise.steps == [(512, 121, pytest.approx(seconds_per_window))] * 3
+    assert denoise.steps == [(512, 121, pytest.approx(seconds_per_window))] * 5
 
 
 def test_the_fixed_part_uses_known_rates_for_what_one_window_cannot_time():
@@ -189,18 +259,36 @@ def test_run_summary_without_mosaics_has_only_scan_and_compose():
     ]
 
 
+def test_a_job_and_the_gui_get_the_same_profile_key_for_the_same_model_choice(monkeypatch):
+    from jasna.gui.models import AppSettings
+    from jasna.ltx.model_files import transformer_name
+
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device: "RTX 5090")
+    settings = AppSettings(ltx_model="distilled4", ltx_fast=False, ltx_vae_encoder="half", ltx_vae_decoder="auto")
+    config = gui_session_config(settings)
+
+    key = speed.model_profile_key("cuda:0", settings, speed.SEGMENT_BUDGET)
+
+    assert key == speed.model_profile_key(torch.device("cuda:0"), config, speed.SEGMENT_BUDGET)
+    assert key == speed.profile_key(
+        "RTX 5090", transformer_name("distilled4", fast=False, previous=False), ("half", "full"), "segment"
+    )
+    assert key != speed.model_profile_key("cuda:0", settings, speed.FREE_VRAM_BUDGET)
+
+
 def test_segment_estimate_uses_the_learned_rates_of_this_gpu_and_model(tmp_path):
     path = tmp_path / "profile.json"
     rates = {f"{stage}/fixed": 10.0 for stage in speed.TIMED_PASSES}
     rates.update({"encode/window512": 1.0, "denoise/window512": 4.0, "compose/window512": 2.0})
     rates.update({"encode/frame": 0.01, "compose/crop": 0.1})
-    speed.save_rates(path, speed.profile_key("RTX 5090", "m.safetensors", "segment"), rates)
+    speed.save_rates(path, speed.profile_key("RTX 5090", "m.safetensors", VAES, "segment"), rates)
 
     seconds = speed.segment_estimate_seconds(
-        path, "RTX 5090", "m.safetensors", frames=300, fps=30.0, megapixels=2.0, window_hop=88
+        path, speed.profile_key("RTX 5090", "m.safetensors", VAES, "segment"), frames=300, fps=30.0, megapixels=2.0, window_hop=88
     )
 
-    windows = 4
+    a_36_frame_window_runs_41_frames = 6 / 16
+    windows = 3 + a_36_frame_window_runs_41_frames
     window_frames = 3 * 121 + (300 - 3 * 88)
     crop_megapixels = window_frames * 512 * 512 / 1e6
     assert seconds == pytest.approx(
@@ -213,10 +301,10 @@ def test_a_segment_that_fits_one_window_is_estimated_at_its_short_windows_share(
     rates = {f"{stage}/fixed": 10.0 for stage in speed.TIMED_PASSES}
     rates.update({"encode/window512": 16.0, "denoise/window512": 32.0, "compose/window512": 16.0})
     rates.update({"encode/frame": 0.0, "compose/crop": 0.0})
-    speed.save_rates(path, speed.profile_key("RTX 5090", "m.safetensors", "segment"), rates)
+    speed.save_rates(path, speed.profile_key("RTX 5090", "m.safetensors", VAES, "segment"), rates)
 
     seconds = speed.segment_estimate_seconds(
-        path, "RTX 5090", "m.safetensors", frames=30, fps=30.0, megapixels=2.0, window_hop=88
+        path, speed.profile_key("RTX 5090", "m.safetensors", VAES, "segment"), frames=30, fps=30.0, megapixels=2.0, window_hop=88
     )
 
     latents_of_a_33_frame_window = 5
@@ -225,7 +313,7 @@ def test_a_segment_that_fits_one_window_is_estimated_at_its_short_windows_share(
 
 def test_segment_estimate_without_a_profile_assumes_five_times_the_range(tmp_path):
     seconds = speed.segment_estimate_seconds(
-        tmp_path / "missing.json", "RTX 5090", "m.safetensors", frames=600, fps=30.0, megapixels=2.0, window_hop=88
+        tmp_path / "missing.json", speed.profile_key("RTX 5090", "m.safetensors", VAES, "segment"), frames=600, fps=30.0, megapixels=2.0, window_hop=88
     )
     assert seconds == pytest.approx(30.0 + 5 * 20.0)
 

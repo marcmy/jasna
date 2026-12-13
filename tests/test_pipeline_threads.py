@@ -8,10 +8,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from factories import RecordingWriter, make_pipeline, pass_context, video_metadata
+from factories import RecordingWriter, make_pipeline, pass_context, scripted_detections, video_metadata
 from jasna.blend_buffer import BlendBuffer
 from jasna.frame_queue import FrameQueue
-from jasna.pipeline import _OfflineFrameWriter
+from jasna.media.frames import SpanCut
+from jasna.offline_writer import OfflineFrameWriter
 from jasna.pipeline_items import FrameMeta, SENTINEL
 from jasna.pipeline_threads import (
     blend_encode_loop,
@@ -40,7 +41,7 @@ def _register_frames(**kwargs):
     return start + len(kwargs["pts_list"])
 
 
-def _decode(reader, *, process=_register_frames, end_pts=None, effect_ranges=None, **context):
+def _decode(reader, *, process=_register_frames, effect_ranges=None, **context):
     """Run ``decode_detect_loop`` over ``reader``; returns the frame metadata, error holder and detection mock."""
     ctx = pass_context(metadata=video_metadata(num_frames=100), **context)
     pipeline = make_pipeline(
@@ -55,7 +56,6 @@ def _decode(reader, *, process=_register_frames, end_pts=None, effect_ranges=Non
         decode_detect_loop(
             ctx,
             pipeline,
-            end_pts=end_pts,
             effect_ranges=effect_ranges,
             output_frame_count=None,
             output_fps=None,
@@ -90,13 +90,39 @@ def test_segment_pass_trims_at_end_and_detects_only_exact_effect_frames():
         _reader([(frames, [60, 61, 62, 63, 64, 65])]),
         batch_size=6,
         seek_ts=2.5,
-        end_pts=64,
+        cut=SpanCut(64),
         effect_ranges=((61, 63),),
     )
 
     assert [call.kwargs["pts_list"] for call in detect.call_args_list] == [[61, 62]]
     assert [meta.pts for meta in metas] == [60, 61, 62, 63]
     assert [meta.apply_effect for meta in metas] == [False, True, True, False]
+
+
+@pytest.mark.parametrize(
+    ("frame_stride", "restored_clips"), [(1, 0), (2, 1)], ids=["every-frame", "60-fps-reduced-to-30"]
+)
+def test_min_detection_duration_counts_source_frames(frame_stride, restored_clips):
+    """A mosaic in one decoded frame lasted one source frame, or two when only every second frame is decoded."""
+    ctx = pass_context(metadata=video_metadata(num_frames=3), frame_stride=frame_stride, batch_size=1)
+    pipeline = make_pipeline(
+        detection_model=scripted_detections([True, False, False]),
+        max_clip_size=10, temporal_overlap=0, max_detection_gap=0, min_detection_duration=2, scene_detection=False,
+    )
+    frame = torch.zeros((1, 3, 8, 8), dtype=torch.uint8)
+    with (
+        patch("jasna.pipeline_threads.VideoReader", return_value=_reader([(frame, [pts]) for pts in range(3)])),
+        patch("jasna.pipeline_threads.torch.cuda.set_device"),
+    ):
+        decode_detect_loop(
+            ctx, pipeline, effect_ranges=None, output_frame_count=None, output_fps=None, progress=None
+        )
+
+    assert ctx.error_holder == []
+    clips = []
+    while (item := ctx.clip_queue.get(timeout=0)) is not SENTINEL:
+        clips.append(item)
+    assert len(clips) == restored_clips
 
 
 def test_decode_starts_frame_numbering_at_the_seek_position():
@@ -163,8 +189,10 @@ def test_secondary_loop_exits_on_cancel_and_releases_the_encode_thread():
     assert encode_queue.get() is SENTINEL
 
 
-def _blend_encode(*, pending_tracks=None, encode_items=(), error_holder=None, cancel_event=None):
-    """Run ``blend_encode_loop`` over one frame that waits on ``pending_tracks``; returns what it wrote."""
+def _blend_encode(*, pending_tracks=None, encode_items=(), error_holder=None, cancel_event=None, on_decode=None):
+    """Run ``blend_encode_loop`` over one frame that waits on ``pending_tracks``; returns what it wrote.
+
+    ``on_decode`` runs when the loop reads the source frame."""
     blend_buffer = BlendBuffer(vr_projector=None)
     if pending_tracks is not None:
         blend_buffer.register_frame(0, pending_tracks)
@@ -177,8 +205,13 @@ def _blend_encode(*, pending_tracks=None, encode_items=(), error_holder=None, ca
     writer = RecordingWriter()
     error_holder = [] if error_holder is None else error_holder
 
+    def batches(seek_ts=None):
+        if on_decode is not None:
+            on_decode()
+        yield torch.zeros((1, 3, 8, 8), dtype=torch.uint8), [0]
+
     with (
-        patch("jasna.pipeline_threads.VideoReader", return_value=_reader([(torch.zeros((1, 3, 8, 8), dtype=torch.uint8), [0])])),
+        patch("jasna.pipeline_threads.VideoReader", return_value=_reader(batches)),
         patch("jasna.pipeline_threads.torch.cuda.set_device"),
     ):
         blend_encode_loop(
@@ -194,6 +227,28 @@ def _blend_encode(*, pending_tracks=None, encode_items=(), error_holder=None, ca
             MagicMock(),
         )
     return writer.written, error_holder
+
+
+def test_a_pass_cut_at_a_keyframe_stamped_too_early_writes_each_frame_with_its_own_pts():
+    # #951: the start keyframe 41 is decoded from the GOP before, so both readers of the pass drop
+    # the frames before it, also its late frame stamped 50.
+    def batches(seek_ts=None):
+        for pts in ([30, 50], [38, 41, 70], [60]):
+            yield torch.tensor(pts, dtype=torch.uint8).view(-1, 1, 1, 1).expand(-1, 3, 2, 2).clone(), pts
+
+    ctx = pass_context(seek_ts=1.0, cut=SpanCut(100, 41, late_at_start=(50,)), metadata=video_metadata(num_frames=100))
+    writer = RecordingWriter()
+    with (
+        patch("jasna.pipeline_threads.VideoReader", return_value=_reader(batches)),
+        patch("jasna.pipeline_threads.torch.cuda.set_device"),
+        patch("jasna.pipeline_threads.finalize_processing"),
+    ):
+        decode_detect_loop(
+            ctx, make_pipeline(), effect_ranges=(), output_frame_count=None, output_fps=None, progress=None
+        )
+        blend_encode_loop(ctx, writer, MagicMock())
+
+    assert [(int(frame[0, 0, 0]), pts) for frame, pts in writer.written] == [(41, 41), (70, 70), (60, 60)]
 
 
 def test_blend_encode_writes_nothing_once_cancelled():
@@ -214,18 +269,26 @@ def test_blend_encode_stops_waiting_for_a_restored_frame_when_another_thread_fai
     assert errors == [failure]
 
 
-def test_blend_encode_writes_the_source_frame_when_secondary_ends_without_its_restoration():
+def test_blend_encode_fails_the_pass_when_secondary_ends_without_a_frames_restoration():
     written, errors = _blend_encode(pending_tracks={99}, encode_items=[SENTINEL])
 
-    assert [pts for _, pts in written] == [0]
-    assert errors == []
+    assert written == []
+    assert [str(error) for error in errors] == ["frame 0 was never restored"]
+
+
+def test_blend_encode_does_not_write_a_frame_whose_restoration_a_cancel_interrupted():
+    cancel = threading.Event()
+
+    written, errors = _blend_encode(pending_tracks={99}, cancel_event=cancel, on_decode=cancel.set)
+
+    assert written == [] and errors == []
 
 
 @pytest.mark.parametrize(("finished", "completes", "aborts"), [(True, 1, 0), (False, 0, 1)])
 def test_offline_frame_writer_completes_the_output_only_when_finished(finished, completes, aborts):
     encoder = MagicMock()
     heartbeat = [0.0]
-    writer = _OfflineFrameWriter(encoder, heartbeat)
+    writer = OfflineFrameWriter(encoder, heartbeat)
     writer.close()
     assert encoder.__enter__.call_count == 0 and encoder.abort.call_count == 0
 
@@ -321,6 +384,46 @@ def test_streaming_pass_worker_failure_stops_a_writer_waiting_for_player_demand(
     assert demand_stopped == [True]
     assert caught.value is failure
     assert not cancel.is_set()
+
+
+def test_streaming_pass_raises_a_worker_failure_even_when_a_seek_arrived_with_it():
+    failed = threading.Event()
+    failure = RuntimeError("decode failed")
+    server = _streaming_server()
+
+    def fail_decode(ctx, *args, **kwargs):
+        ctx.error_holder.append(failure)
+        failed.set()
+
+    def seek_once_decode_failed(start_segment):
+        assert failed.wait(timeout=5)
+        return 10
+
+    def wait_for_stop(ctx):
+        assert ctx.stop_event.wait(timeout=5)
+
+    server.consume_seek_for_pass.side_effect = seek_once_decode_failed
+    metadata = video_metadata(num_frames=1)
+    with (
+        patch("jasna.pipeline_threads.VideoReader", return_value=_reader([(torch.zeros(1, 3, 8, 8), [0])])),
+        patch("jasna.pipeline_threads.torch.cuda.set_device"),
+        patch("jasna.pipeline_threads.decode_detect_loop", side_effect=fail_decode),
+        patch("jasna.pipeline_threads.primary_restore_loop", side_effect=wait_for_stop),
+        patch("jasna.pipeline_threads.secondary_restore_loop", side_effect=wait_for_stop),
+        patch("jasna.pipeline_threads.VramOffloader"),
+        pytest.raises(RuntimeError, match="decode failed") as caught,
+    ):
+        _run_streaming_pass(
+            pipeline=_streaming_pipeline(metadata),
+            metadata=metadata,
+            hls_server=server,
+            streaming_encoder=MagicMock(frames_per_segment=1),
+            start_segment=0,
+            start_time=0.0,
+            cancel_event=threading.Event(),
+        )
+
+    assert caught.value is failure
 
 
 @pytest.mark.parametrize("seek", [None, 10], ids=["completes", "seeks"])

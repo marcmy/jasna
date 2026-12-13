@@ -46,8 +46,19 @@ def require_protection() -> None:
 def typed_license_code(text: str) -> str:
     """The License code as pasted, without the full-width characters, spaces, line breaks and invisible characters
     that input methods and chat apps add."""
+    if is_frozen():
+        from jasna.protection.lease import verify_activation
+
+        verify_activation()
     normalized = unicodedata.normalize("NFKC", text)
     return "".join(c for c in normalized if not c.isspace() and unicodedata.category(c) != "Cf")
+
+
+class InstalledFileBlocked(Exception):
+    """LTX could not use a Jasna file as it was installed, mostly because an antivirus moved or
+    locked it; ``path`` names it."""
+
+    path: str
 
 
 class LicenseCheckStopped(Exception):

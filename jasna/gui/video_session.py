@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Callable, Hashable, Mapping
 
 from jasna.gui.models import AppSettings
 from jasna.gui.queues import CommandWorker
-from jasna.session_config import SessionConfig, ltx_unsupported_options
+from jasna.session_config import OptionProblem, SessionConfig, option_problems
 from jasna.session_factory import ImageSession, RestorationSession
 
 if TYPE_CHECKING:
@@ -62,7 +62,43 @@ def restorer_session_key(settings: AppSettings) -> tuple:
     return key
 
 
+def next_video_keeps_ltx_worker(settings: AppSettings, next_settings: AppSettings) -> bool:
+    """Whether the LTX worker of a video that finished with ``settings`` stays running for the
+    next queued video: only when that one restores with LTX in the same restoration session,
+    so the worker never idles beside other work."""
+    return next_settings.restoration_model == "ltx" and (
+        restorer_session_key(next_settings) == restorer_session_key(settings)
+    )
+
+
 GUI_DEVICE = "cuda:0"
+
+SETTINGS_LEFT_OUT = frozenset({"secondary_restoration", "denoise_strength", "tvai_denoise", "fmp4"})
+"""Settings (as ``SessionConfig`` fields) a job runs without when it cannot use them, where
+other mistakes stop Start. The panel hides the rows of the first three for a restoration model
+that does not use them and keeps their values; Playable While Processing is one switch for a
+queue of whole videos and videos with ranges."""
+
+
+def job_option_problems(settings: AppSettings, *, has_ranges: bool) -> list[OptionProblem]:
+    return option_problems(
+        restoration_model=settings.restoration_model,
+        routing=settings.ltx_auto_split,
+        secondary_restoration=settings.secondary_restoration,
+        denoise_strength=settings.denoise_strength,
+        tvai_denoise=settings.tvai_denoise,
+        upscale_model=settings.upscale_model,
+        frame_generation=settings.frame_generation,
+        fmp4=settings.fmp4,
+        retarget_high_fps=settings.retarget_high_fps,
+        has_ranges=has_ranges,
+        streaming=False,
+    )
+
+
+def settings_left_out(settings: AppSettings) -> frozenset[str]:
+    """The ``SETTINGS_LEFT_OUT`` the job's restoration model cannot use."""
+    return SETTINGS_LEFT_OUT & {problem.option for problem in job_option_problems(settings, has_ranges=False)}
 
 
 def video_session_config(
@@ -82,14 +118,7 @@ def video_session_config(
 
     det_name = coerce_detection_model_name(str(settings.detection_model))
     restores = settings.restoration_model != "none"
-    ltx_unsupported = () if settings.restoration_model != "ltx" else ltx_unsupported_options(
-        routing=settings.ltx_auto_split,
-        secondary_restoration=settings.secondary_restoration,
-        denoise_strength=settings.denoise_strength,
-    )
-    secondary_restoration = (
-        settings.secondary_restoration if restores and "secondary_restoration" not in ltx_unsupported else "none"
-    )
+    left_out = settings_left_out(settings)
     return SessionConfig(
         device=GUI_DEVICE,
         fp16=bool(settings.fp16_mode),
@@ -100,6 +129,7 @@ def video_session_config(
         max_detection_gap=int(settings.max_detection_gap),
         min_detection_duration=int(settings.min_detection_duration),
         scene_detection=bool(settings.scene_detection),
+        auto_segments=bool(settings.auto_segments) and restores,
         restoration_model_name=settings.restoration_model,
         restoration_model_path=default_restoration_model_path(settings.restoration_model) if restores else None,
         ltx_large_canvas=bool(settings.ltx_large_canvas),
@@ -115,14 +145,14 @@ def video_session_config(
         compile_basicvsrpp=bool(settings.compile_basicvsrpp),
         max_clip_size=int(settings.max_clip_size),
         temporal_overlap=int(settings.temporal_overlap),
-        denoise_strength=settings.denoise_strength if restores and "denoise_strength" not in ltx_unsupported else "none",
-        secondary_restoration=secondary_restoration,
+        denoise_strength="none" if "denoise_strength" in left_out else settings.denoise_strength,
+        secondary_restoration="none" if "secondary_restoration" in left_out else settings.secondary_restoration,
         tvai_ffmpeg_path=settings.tvai_ffmpeg_path,
         tvai_model=settings.tvai_model,
         tvai_scale=int(settings.tvai_scale),
         tvai_args=settings.tvai_args,
         tvai_workers=int(settings.tvai_workers),
-        tvai_denoise=bool(settings.tvai_denoise and secondary_restoration == "tvai"),
+        tvai_denoise=bool(settings.tvai_denoise) and "tvai_denoise" not in left_out,
         decode_backend=settings.decode_backend,
         deinterlace=settings.deinterlace,
         rtx_scale=int(settings.rtx_scale),
@@ -134,6 +164,7 @@ def video_session_config(
         codec=codec,
         encoder_vendor=encoder_vendor,
         encoder_settings=dict(encoder_settings),
+        split_encode=bool(settings.split_encode),
         lut_path=(settings.lut_path or "").strip() or None,
         sharpen_strength=float(settings.sharpen_strength),
         retarget_high_fps=settings.retarget_high_fps,
@@ -201,7 +232,7 @@ def build_image_session(
     import torch
 
     from jasna.engine_paths import SD15_DIR
-    from jasna.gui.locales import t
+    from jasna.locales import t
     from jasna.mosaic.detection_registry import default_detection_batch_size, resolve_detection_model
     from jasna.restorer.sd15_download import bundle_present
     from jasna.session_factory import build_image_session as build_session
@@ -211,7 +242,7 @@ def build_image_session(
     detection_model_name, detection_model_path, _ = resolve_detection_model(
         str(settings.detection_model), "", None
     )
-    device = torch.device("cuda:0")
+    device = torch.device(GUI_DEVICE)
     return build_session(
         detection_model_name,
         detection_model_path,
@@ -223,7 +254,7 @@ def build_image_session(
     )
 
 
-def release_session_memory(device: "torch.device") -> None:
+def release_session_memory(device: "torch.device | str") -> None:
     import gc
     import torch
     from jasna.accelerator import empty_cache, ipc_collect, synchronize

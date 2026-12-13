@@ -12,10 +12,10 @@ from PIL import Image
 from tkinter import messagebox
 
 from jasna.gui import scaling
-from jasna.gui.locales import t
+from jasna.locales import t
 from jasna.gui.models import AppSettings, JobItem
 from jasna.gui.components import Tooltip, grab_modal
-from jasna.gui.ltx_models import model_key
+from jasna.gui.ltx_models import ltx_model_name, ltx_model_tooltip
 from jasna import __version__
 from jasna.gui.components import Toast
 from jasna.gui.mask_feedback import (
@@ -74,8 +74,9 @@ class SegmentEditor(ctk.CTkToplevel):
         self._is_gpu_busy = is_gpu_busy
         self._set_preview_gpu_busy = set_preview_gpu_busy
         self._ltx_unavailable_reason = ltx_unavailable_reason
-        self._ltx_key = model_key("ltx", get_settings().ltx_model)
-        self._ltx_label = t(f"model_{self._ltx_key}")
+        settings = get_settings()
+        self._ltx_choice = (settings.ltx_model, settings.ltx_previous_models)
+        self._ltx_label = ltx_model_name(*self._ltx_choice)
         self._on_saved = on_saved
         self._on_closed = on_closed
         self._state: SegmentEditorState | None = None
@@ -292,7 +293,7 @@ class SegmentEditor(ctk.CTkToplevel):
             parent,
             state=self._state,
             job_ltx_seed=self._job_ltx_seed,
-            ltx_key=self._ltx_key,
+            ltx_tooltip=ltx_model_tooltip(*self._ltx_choice),
             ltx_label=self._ltx_label,
             ltx_blocked_reason=self._ltx_unavailable_reason,
             scanning=self._scanning,

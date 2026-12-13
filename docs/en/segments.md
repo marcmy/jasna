@@ -1,11 +1,31 @@
 # Restoring Only Parts of a Video
 
 You don't have to restore the whole video. Choose only the scenes with mosaics.
-Jasna copies the rest without changes, so it is much faster and the other
-parts keep their original quality. The output is still the full video.
+Jasna copies the other parts at their original quality. The output is still the full video.
 With a [Color LUT](advanced_processing.md#color-lut) or
 [Sharpening](advanced_processing.md#sharpening), the rest is encoded again
 instead, so they cover the whole video. This takes longer.
+
+## Only the Scenes With Mosaics
+
+Turn on **Restore only scenes with mosaics** (under the restoration model), or
+use `--segments auto`. Jasna first finds the scenes with mosaics in each video,
+then restores only those and copies the rest:
+
+```bash
+jasna --input videos/ --output restored/ --segments auto
+```
+
+Finding scenes adds a scan. If mosaics occur throughout the video, restoring
+the whole video can be faster.
+
+- If the scan finds no mosaics, Jasna skips the video. Your own ranges take priority.
+- In the GUI, the found ranges stay with the video in the queue, so you can
+  check them in the editor and the next run uses them again.
+- Jasna can skip the scan and restore the whole video if it cannot copy
+  the other scenes. This happens with CPU encoding, a color LUT, sharpening
+  or some H.264 files. The log shows why.
+- With ranges, LTX keeps 60 FPS. Restoring the whole video can reduce it to 30 FPS.
 
 ## Segment Editor (GUI)
 
@@ -78,13 +98,14 @@ be cut at some frames.
 Limits:
 
 - Works on NVIDIA and AMD.
-- One video at a time. No folders, images or streaming.
-- Input: H.264, HEVC or AV1. Output: MP4, MOV or MKV.
+- One video at a time (`--segments auto` also takes a folder). No images or
+  streaming.
+- Input must be 4:2:0 H.264 (8-bit), HEVC or AV1. Save as MP4, MOV or MKV.
 - The output codec is always the input codec. `--cq` and `--encoder-settings`
   are used only when `--codec` (default `hevc`) is the input codec.
-- On AMD, some H.264 files are encoded again in full. Only the ranges are
-  restored. The same happens to every file with the CPU [video encoder](advanced_processing.md#video-encoder),
-  and LTX ranges can't be used with it.
+- With the [CPU encoder](advanced_processing.md#video-encoder) or some H.264
+  files, BasicVSR++ restores your ranges but encodes the whole video again.
+  These jobs start over if stopped. LTX ranges are unavailable in these cases.
 - With `--restoration-model-name ltx`, every range uses LTX.
 - Cannot be used with `--retarget-high-fps on`, `--fmp4`, `--frame-generation`, `--deinterlace double` or `--upscale`.
 - Interlaced videos can't be used.
@@ -93,8 +114,9 @@ If the input can't be used, Jasna stops with an error before it starts.
 
 ## Working Directory
 
-Jasna keeps the finished parts of the video in a hidden `.jasna-resume` folder
-next to the output (can be several GB). It is deleted when the video finishes.
+For jobs you can pause, Jasna keeps finished parts in a hidden folder
+next to the output, such as `.Sample 1_restored.jasna-resume`. The folder can take
+several GB. Jasna deletes it when the video finishes.
 If the job is paused or fails, the parts stay, so the next run with the same
 settings continues. To use another disk (faster or bigger), set
 **Working Directory** in the **Output** tab (**Expert** view), or:

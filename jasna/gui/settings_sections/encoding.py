@@ -2,11 +2,12 @@
 
 import customtkinter as ctk
 from tkinter import filedialog
+from typing import get_args
 
 from jasna.accelerator import AcceleratorVendor, vendor_for_device
 from jasna.gui.components import Tooltip
 from jasna.gui.icons import CompactSwitch
-from jasna.gui.locales import t
+from jasna.locales import t
 from jasna.gui.settings_sections.widgets import (
     SLIDER_WIDTH,
     Row,
@@ -21,7 +22,14 @@ from jasna.gui.settings_sections.widgets import (
 )
 from jasna.gui.theme import Colors, Fonts, Sizing
 from jasna.media.encoder_settings import FIXED_QUALITY_CODECS, encoder_cq_spec, resolve_cq
-from jasna.session_config import DEFAULT_CODEC
+from jasna.session_config import (
+    DEFAULT_CODEC,
+    FileConflictName,
+    FrameGenerationName,
+    RetargetHighFpsName,
+    SavedProgressConflictName,
+    VideoEncoderName,
+)
 
 CODEC_CANONICAL_TO_LABEL = {
     "hevc": "HEVC (H.265)",
@@ -54,7 +62,7 @@ class EncodingSection:
         Tooltip(self._widgets["conflict_warning"], t("file_conflict_overwrite_warning"))
         self._widgets["file_conflict"] = option_menu(
             conflict_row,
-            {value: t(f"file_conflict_{value}") for value in ("auto_rename", "overwrite", "skip")},
+            {value: t(f"file_conflict_{value}") for value in get_args(FileConflictName)},
             self._on_file_conflict_changed,
             width=140,
         )
@@ -64,7 +72,7 @@ class EncodingSection:
         add_setting_label(progress_conflict_row, "saved_progress_conflict")
         self._widgets["saved_progress_conflict"] = option_menu(
             progress_conflict_row,
-            {value: t(f"saved_progress_conflict_{value}") for value in ("ask", "start_over", "skip")},
+            {value: t(f"saved_progress_conflict_{value}") for value in get_args(SavedProgressConflictName)},
             lambda _value: self._on_modified(),
             width=140,
         )
@@ -105,7 +113,7 @@ class EncodingSection:
         add_setting_label(video_encoder_row, "video_encoder")
         self._widgets["video_encoder"] = option_menu(
             video_encoder_row,
-            {value: t(f"video_encoder_{value}") for value in ("gpu", "cpu")},
+            {value: t(f"video_encoder_{value}") for value in get_args(VideoEncoderName)},
             self._on_video_encoder_changed,
             width=120,
         )
@@ -130,7 +138,7 @@ class EncodingSection:
         add_setting_label(retarget_row, "retarget_high_fps")
         self._widgets["retarget_high_fps"] = option_menu(
             retarget_row,
-            {mode: t(f"retarget_high_fps_{mode}") for mode in ("auto", "on", "off")},
+            {mode: t(f"retarget_high_fps_{mode}") for mode in get_args(RetargetHighFpsName)},
             lambda _value: self._on_modified(),
             width=140,
         )
@@ -139,7 +147,10 @@ class EncodingSection:
         frame_generation_row = ctk.CTkFrame(inner, fg_color="transparent")
         add_setting_label(frame_generation_row, "frame_generation")
         self._widgets["frame_generation"] = option_menu(
-            frame_generation_row, {"none": t("frame_generation_off"), "2x": "2x"}, lambda _value: self._on_modified(), width=120
+            frame_generation_row,
+            {mode: t("frame_generation_off") if mode == "none" else mode for mode in get_args(FrameGenerationName)},
+            lambda _value: self._on_modified(),
+            width=120,
         )
         self._widgets["frame_generation"].pack(side="right")
         self._frame_generation_supported = True
@@ -167,6 +178,11 @@ class EncodingSection:
         self._widgets["lut_path"].pack(side="left", fill="x", expand=True, padx=(0, 4))
 
         folder_button(lut_input_row, self._browse_lut_path, background=Colors.BG_CARD, height=28).pack(side="right")
+
+        split_encode_row = ctk.CTkFrame(inner, fg_color="transparent")
+        add_setting_label(split_encode_row, "split_encode")
+        self._widgets["split_encode"] = CompactSwitch(split_encode_row, self._on_modified, Colors.BG_PANEL)
+        self._widgets["split_encode"].pack(side="right")
 
         args_label_row = ctk.CTkFrame(inner, fg_color="transparent")
         add_setting_label(args_label_row, "custom_args", "encoder_custom_args")
@@ -202,6 +218,7 @@ class EncodingSection:
             Row(fmp4_row, row_gap, "advanced"),
             Row(lut_row, label_gap, "advanced"),
             Row(lut_input_row, input_gap, "advanced"),
+            Row(split_encode_row, label_gap, "expert"),
             Row(args_label_row, label_gap, "expert"),
             Row(self._widgets["encoder_custom_args"], input_gap, "expert"),
             Row(working_dir_row, label_gap, "expert"),
@@ -217,7 +234,7 @@ class EncodingSection:
         set_widgets_enabled(
             (self._widgets[key] for key in (
                 "file_conflict", "saved_progress_conflict", "codec", "video_encoder", "encoder_cq", "sharpen_strength",
-                "retarget_high_fps", "fmp4", *_PATH_ENTRIES,
+                "retarget_high_fps", "fmp4", "split_encode", *_PATH_ENTRIES,
             )),
             enabled,
         )
@@ -336,6 +353,7 @@ class EncodingSection:
         self._widgets["retarget_high_fps"].set_value(preset.retarget_high_fps)
         self._widgets["frame_generation"].set_value(preset.frame_generation)
         self._widgets["fmp4"].set(preset.fmp4)
+        self._widgets["split_encode"].set(preset.split_encode)
 
     def collect(self) -> dict:
         return {
@@ -348,6 +366,7 @@ class EncodingSection:
             "retarget_high_fps": self._widgets["retarget_high_fps"].get_value(),
             "frame_generation": self._widgets["frame_generation"].get_value(),
             "fmp4": self._widgets["fmp4"].get() == 1,
+            "split_encode": self._widgets["split_encode"].get() == 1,
             "lut_path": self._widgets["lut_path"].get().strip(),
             "encoder_custom_args": self._widgets["encoder_custom_args"].get(),
             "working_directory": self._widgets["working_directory"].get().strip(),

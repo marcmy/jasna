@@ -54,13 +54,20 @@ def test_the_triton_na3d_on_fp16_inputs_is_as_close_to_fp32_windows_as_on_bf16(k
     assert distance(torch.float16) <= distance(torch.bfloat16)
 
 
-@pytest.mark.parametrize("capability, kernel", [((7, 5), T._fp16_eager_na3d), ((8, 6), na_triton.na3d)])
-def test_gpus_without_triton_tensor_core_dots_use_the_fp16_eager_na3d(capability, kernel, cuda_capability):
+@pytest.mark.parametrize("name, capability, kernel", [
+    ("NVIDIA GeForce RTX 2080 Ti", (7, 5), T._fp16_eager_na3d),
+    ("NVIDIA GeForce GTX 1660 Ti", (7, 5), T._fp32_eager_na3d),
+    ("NVIDIA GeForce RTX 3090", (8, 6), na_triton.na3d),
+])
+def test_gpus_without_triton_tensor_core_dots_use_the_eager_na3d_of_their_fast_dtype(
+        name, capability, kernel, cuda_capability, monkeypatch):
     cuda_capability(capability)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: name)
     assert T.decoder_kernels(torch.device("cuda")).na3d is kernel
 
 
-@pytest.mark.parametrize("kernel, breaks", [(na_triton.na3d, 0), (T._fp16_eager_na3d, 1)], ids=["triton", "fp16 eager"])
+@pytest.mark.parametrize("kernel, breaks", [(na_triton.na3d, 0), (T._fp16_eager_na3d, 1), (T._fp32_eager_na3d, 1)],
+                         ids=["triton", "fp16 eager", "fp32 eager"])
 def test_na3d_compiles_into_the_slab_with_at_most_one_graph_break(kernel, breaks):
     torch.manual_seed(0)
     attn = T.NeighborhoodAttention3D(128, (3, 5, 5), head_dim=64).cuda().bfloat16().eval()
@@ -151,6 +158,39 @@ def test_compiled_fp16_encoder_with_float32_tail_survives_large_activations(monk
     torch.testing.assert_close(compiled.float(), reference.float(), atol=5e-2, rtol=5e-2)
 
 
+WIDE_ENCODER_CONFIG = {"encoder": {
+    **SMALL_ENCODER_CONFIG["encoder"], "out_channels": 128,
+    "blocks": [["res_x", {"num_layers": 2}], *SMALL_ENCODER_CONFIG["encoder"]["blocks"][1:]],
+}}
+
+
+def test_compiled_fp16_tail_encoder_keeps_no_float32_copy_of_block_outputs(monkeypatch):
+    torch.manual_seed(0)
+    encoder = video_encoder.VideoEncoder(**encoder_kwargs(WIDE_ENCODER_CONFIG)).cuda().eval()
+    encoder.to_fp16_with_float32_tail().to(memory_format=torch.channels_last_3d)
+    pixels = (torch.rand(1, 3, 17, 512, 512, device="cuda") * 2 - 1).half()
+    monkeypatch.setattr(video_encoder, "_encode_cropped", video_encoder.encode_cropped)
+    with torch.inference_mode():
+        eager = encoder(pixels)
+        monkeypatch.setattr(video_encoder, "_encode_cropped",
+                            compile_static(video_encoder.encode_cropped, mode="default", device=torch.device("cuda"),
+                                           dtype=torch.float16))
+        encoder(pixels)
+        torch.cuda.synchronize()
+        before = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        compiled = encoder(pixels)
+        activation_peak = torch.cuda.max_memory_allocated() - before
+
+    torch.testing.assert_close(compiled.float(), eager.float(), atol=5e-2, rtol=5e-2)
+    # With a float32 copy of each block output carried into the next block the peak is ~5.1x, else ~3.1x.
+    # Frames this large keep the convolution workspace of a big card below the difference.
+    first_stage_fp16_bytes = 128 * 17 * 128 * 128 * 2
+    assert activation_peak < 4 * first_stage_fp16_bytes
+
+
+@pytest.mark.skipif(torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 8,
+                    reason="the Triton conv3d runs only in the encoder heads of SM 8.6 and newer")
 @pytest.mark.parametrize(("batch", "frames", "residual"), [(1, 5, False), (1, 5, True), (2, 3, True)])
 @pytest.mark.parametrize(("channels", "out_channels", "launch"), [
     (64, 64, video_encoder.ConvLaunch(64, 64, 32, 4, 2, 1)),
@@ -223,3 +263,14 @@ def test_compiled_encoder_with_a_kitchen_fp16_head_matches_float32(monkeypatch):
 
     assert compiled.dtype == torch.bfloat16
     torch.testing.assert_close(compiled.float(), reference.float(), atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.parametrize("dtype, atol", [(torch.float32, 1e-5), (torch.float16, 4e-3)])
+def test_the_cuda_eager_na3d_tiles_give_the_cpu_tiles_result(dtype, atol):
+    torch.manual_seed(0)
+    q, k, v = (torch.randn(1, 9, 10, 14, 2, 32) * 0.3 for _ in range(3))
+    expected = na3d(q, k, v, (3, 5, 5), 0)
+
+    result = na3d(*(x.cuda().to(dtype) for x in (q, k, v)), (3, 5, 5), 0)
+
+    torch.testing.assert_close(result.float().cpu(), expected, atol=atol, rtol=0)

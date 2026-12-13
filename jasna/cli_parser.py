@@ -1,10 +1,12 @@
 """The ``jasna`` command line: options, their defaults and help (``jasna.cli_help``)."""
 
 import argparse
+import os
 from typing import get_args
 
 from jasna import __version__
 from jasna.cli_help import CLI_HELP
+from jasna.post_export_action import POST_EXPORT_ACTIONS
 from jasna.session_config import (
     DEFAULT_DEINTERLACE,
     DEFAULT_RETARGET_HIGH_FPS,
@@ -17,6 +19,7 @@ from jasna.session_config import (
     DEFAULT_TEMPORAL_OVERLAP,
     DEFAULT_UPSCALE_HEIGHT,
     DEFAULT_UPSCALE_STRENGTH,
+    LTX_AUTO_DEFAULT_PERCENT,
     LTX_DEFAULT_MODEL,
     LTX_DEFAULT_OVERLAP,
     LTX_DEFAULT_SEED,
@@ -41,27 +44,36 @@ from jasna.session_config import (
     UPSCALE_RTX_DEFAULT_DENOISE,
     UPSCALE_RTX_DEFAULT_QUALITY,
     CodecName,
+    DecodeBackendName,
+    DenoiseStrengthName,
     Dlss5PresetName,
     Dlss5StyleName,
+    FrameGenerationName,
     LtxModelName,
     LtxVaeName,
     RestorationModelName,
     RtxLevelName,
     RtxQualityName,
+    RtxScale,
+    SecondaryRestorationName,
+    TvaiScale,
     UpscaleModelName,
     VideoEncoderName,
+    VrModeName,
 )
 
 
-# CLI restoration model name -> (restoration backend, LTX model variant).
-CLI_RESTORATION_MODELS: dict[str, tuple[RestorationModelName, LtxModelName]] = {
-    "basicvsrpp": ("basicvsrpp", LTX_DEFAULT_MODEL),
-    "ltx-basic": ("ltx", "distilled1"),
-    "ltx": ("ltx", "distilled2"),
-    "ltx-4step": ("ltx", "distilled4"),
-    "ltx-8step": ("ltx", "distilled"),
-    "ltx-undistilled": ("ltx", "undistilled"),
-    "none": ("none", LTX_DEFAULT_MODEL),
+# CLI restoration model name -> (restoration backend, LTX model variant, its previous release).
+CLI_RESTORATION_MODELS: dict[str, tuple[RestorationModelName, LtxModelName, bool]] = {
+    "basicvsrpp": ("basicvsrpp", LTX_DEFAULT_MODEL, False),
+    "ltx-basic": ("ltx", "distilled1", False),
+    "ltx": ("ltx", "distilled2", False),
+    "ltx-v1": ("ltx", "distilled2", True),
+    "ltx-4step": ("ltx", "distilled4", False),
+    "ltx-4step-v1": ("ltx", "distilled4", True),
+    "ltx-8step": ("ltx", "distilled", False),
+    "ltx-undistilled": ("ltx", "undistilled", False),
+    "none": ("none", LTX_DEFAULT_MODEL, False),
 }
 
 class _ShortErrorParser(argparse.ArgumentParser):
@@ -164,12 +176,6 @@ def build_parser() -> argparse.ArgumentParser:
         help=CLI_HELP["ltx_fast"],
     )
     restoration.add_argument(
-        "--ltx-previous-models",
-        default=False,
-        action=argparse.BooleanOptionalAction,
-        help=CLI_HELP["ltx_previous_models"],
-    )
-    restoration.add_argument(
         "--ltx-trial",
         default=False,
         action=argparse.BooleanOptionalAction,
@@ -178,7 +184,7 @@ def build_parser() -> argparse.ArgumentParser:
     restoration.add_argument(
         "--ltx-auto-split",
         type=float,
-        default=0,
+        default=LTX_AUTO_DEFAULT_PERCENT,
         metavar="PERCENT",
         help=CLI_HELP["ltx_auto_split"],
     )
@@ -204,7 +210,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--denoise",
         type=str,
         default="none",
-        choices=["none", "low", "medium", "high"],
+        choices=get_args(DenoiseStrengthName),
         help=CLI_HELP["denoise"],
     )
 
@@ -213,7 +219,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--secondary-restoration",
         type=str,
         default="none",
-        choices=["none", "unet-4x", "tvai", "rtx-super-res"],
+        choices=get_args(SecondaryRestorationName),
         help=CLI_HELP["secondary_restoration"],
     )
 
@@ -277,28 +283,28 @@ def build_parser() -> argparse.ArgumentParser:
         "--rtx-scale",
         type=int,
         default=RTX_DEFAULT_SCALE,
-        choices=[2, 4],
+        choices=get_args(RtxScale),
         help=CLI_HELP["rtx_scale"],
     )
     rtx.add_argument(
         "--rtx-quality",
         type=str,
         default=RTX_DEFAULT_QUALITY,
-        choices=["low", "medium", "high", "ultra"],
+        choices=get_args(RtxQualityName),
         help=CLI_HELP["rtx_quality"],
     )
     rtx.add_argument(
         "--rtx-denoise",
         type=str,
         default=RTX_DEFAULT_DENOISE,
-        choices=["none", "low", "medium", "high", "ultra"],
+        choices=get_args(RtxLevelName),
         help=CLI_HELP["rtx_denoise"],
     )
     rtx.add_argument(
         "--rtx-deblur",
         type=str,
         default=RTX_DEFAULT_DEBLUR,
-        choices=["none", "low", "medium", "high", "ultra"],
+        choices=get_args(RtxLevelName),
         help=CLI_HELP["rtx_deblur"],
     )
 
@@ -381,7 +387,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--tvai-scale",
         type=int,
         default=TVAI_DEFAULT_SCALE,
-        choices=[1, 2, 4],
+        choices=get_args(TvaiScale),
         help=CLI_HELP["tvai_scale"],
     )
     tvai.add_argument(
@@ -450,7 +456,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--vr-mode",
         type=str,
         default="auto",
-        choices=["auto", "off", "sbs", "sbs-fisheye", "tb"],
+        choices=get_args(VrModeName),
         help=CLI_HELP["vr_mode"],
     )
 
@@ -523,6 +529,11 @@ def build_parser() -> argparse.ArgumentParser:
         help=CLI_HELP["encoder_settings"],
     )
     encoding.add_argument(
+        "--split-encode",
+        action="store_true",
+        help=CLI_HELP["split_encode"],
+    )
+    encoding.add_argument(
         "--lut",
         type=str,
         default="",
@@ -554,7 +565,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--frame-generation",
         type=str,
         default="none",
-        choices=["none", "2x"],
+        choices=get_args(FrameGenerationName),
         help=CLI_HELP["frame_generation"],
     )
     encoding.add_argument(
@@ -578,7 +589,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--post-export-action",
         type=str,
         default="none",
-        choices=["none", "shutdown", "command"],
+        choices=POST_EXPORT_ACTIONS,
         help=CLI_HELP["post_export_action"],
     )
     post_export.add_argument(
@@ -612,16 +623,36 @@ def build_parser() -> argparse.ArgumentParser:
 
 LTX_ONLY_ARG_DESTS = (
     "ltx_fast", "ltx_large_canvas", "ltx_overlap", "ltx_vae_encoder", "ltx_vae_decoder", "ltx_seed", "ltx_trial",
-    "ltx_auto_split", "ltx_previous_models",
+    "ltx_auto_split",
 )
 
 BASICVSRPP_ONLY_ARG_DESTS = ("compile_basicvsrpp",)
 
+# Options of BasicVSR++ restoring a video in clips, which LTX never does: the small mosaics it
+# sends to BasicVSR++ are restored window by window, without a secondary restoration.
+BASICVSRPP_CLIP_ARG_DESTS = ("temporal_overlap", "rtx_scale")
+
 # Options that only matter when a restoration model finds and restores mosaics.
 RESTORATION_ONLY_ARG_DESTS = (
-    "restoration_model_path", "max_clip_size", "temporal_overlap", "denoise", "secondary_restoration",
-    "rtx_scale", "rtx_quality", "rtx_denoise", "rtx_deblur",
-    "tvai_ffmpeg_path", "tvai_model", "tvai_scale", "tvai_args", "tvai_workers", "tvai_denoise",
+    "restoration_model_path", "max_clip_size", "rtx_quality", "rtx_denoise", "rtx_deblur",
+    "tvai_ffmpeg_path", "tvai_model", "tvai_scale", "tvai_args", "tvai_workers",
     "detection_model", "detection_model_path", "detection_score_threshold", "max_detection_gap",
     "min_detection_duration", "scene_detection", "vr_mode",
 )
+
+
+def batch_size_from_args(args: argparse.Namespace) -> int:
+    from jasna.mosaic.detection_registry import default_detection_batch_size
+
+    return int(args.batch_size) if args.batch_size is not None else default_detection_batch_size(args.device)
+
+
+def _env_choice(name: str, choices: tuple[str, ...]) -> str:
+    value = os.environ.get(name, "auto")
+    if value not in choices:
+        raise ValueError(f"{name}={value!r} is not one of {', '.join(choices)}")
+    return value
+
+
+def decode_backend_from_env() -> DecodeBackendName:
+    return _env_choice("JASNA_DECODE_BACKEND", get_args(DecodeBackendName))

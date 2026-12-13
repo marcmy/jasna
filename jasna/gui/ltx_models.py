@@ -8,21 +8,65 @@ from jasna import system_requirements
 from jasna.accelerator import AcceleratorVendor
 from jasna.gui.download_worker import start_download
 from jasna.license_status import read_license_info
-from jasna.gui.locales import t
+from jasna.locales import t
+from jasna.gui.models import AppSettings
 from jasna.gui.queues import MainThreadCalls
-from jasna.ltx import downloads, model_files
-from jasna.ltx.model_files import LTX_MODELS, DownloadableFile
+from jasna import downloads
+from jasna.downloads import DownloadableFile
+from jasna.ltx import model_files
+from jasna.ltx.downloads import ltx_sources
+from jasna.ltx.model_files import LTX_MODELS, MODELS_WITH_PREVIOUS_RELEASE
 from jasna.license_api import ltx_driver_mismatch, protection_available
-from jasna.session_config import LtxModelName, LtxVaeName
+from jasna.session_config import LTX_DEFAULT_MODEL, LTX_TIME_VS_DEFAULT, LtxModelName, LtxVaeName, ltx_speed_ratio
 
 Variant = tuple[LtxModelName, bool]
 
+_V1_SUFFIX = "_v1"
+_GOOD_QUALITY_MODEL: LtxModelName = "distilled4"
 
-def model_key(restoration_model: str, ltx_model: str) -> str:
-    """Locale stem naming a restoration choice: ``model_<key>`` and ``tip_model_<key>``."""
-    if restoration_model != "ltx":
-        return "basicvsrpp"
-    return f"ltx_{ltx_model}"
+
+def ltx_entry(model: LtxModelName, previous: bool) -> str:
+    """The LTX model menu entry of ``model`` and its release: ``<model>_v1`` for the previous release
+    of a model that has a newer one; a model with only one release is its own entry."""
+    return f"{model}{_V1_SUFFIX}" if previous and model in MODELS_WITH_PREVIOUS_RELEASE else model
+
+
+def ltx_entry_choice(entry: str) -> tuple[LtxModelName, bool]:
+    """(model, previous release) of an LTX model menu entry."""
+    model = entry.removesuffix(_V1_SUFFIX)
+    return model, model != entry
+
+
+def _ltx_display_name(model: LtxModelName, previous: bool) -> str:
+    """The model's name, with "v1" for an older model, e.g. "Basic Quality v1"."""
+    name = t(f"ltx_model_{model}")
+    v1 = previous or model not in MODELS_WITH_PREVIOUS_RELEASE
+    return t("ltx_model_v1", name=name) if v1 else name
+
+
+def ltx_model_name(model: LtxModelName, previous: bool) -> str:
+    """The model as the segment editor and download prompts name it, e.g. "LTX (Basic Quality v1)"."""
+    return t("model_ltx_variant", name=_ltx_display_name(model, previous))
+
+
+def ltx_model_option(model: LtxModelName, previous: bool) -> str:
+    """The model's menu entry: its name and how fast it is next to the recommended model; the older
+    release of the recommended model runs as fast as it and shows its name alone."""
+    name = _ltx_display_name(model, previous)
+    if model == LTX_DEFAULT_MODEL:
+        return name if previous else t("ltx_model_option", name=name, speed=t("ltx_model_recommended"))
+    direction = "faster" if LTX_TIME_VS_DEFAULT[model] < 1 else "slower"
+    return t("ltx_model_option", name=name, speed=t(f"ltx_speed_{direction}", ratio=ltx_speed_ratio(model)))
+
+
+def ltx_model_tooltip(model: LtxModelName, previous: bool) -> str:
+    return t(
+        f"tip_model_ltx_{ltx_entry(model, previous)}",
+        name=_ltx_display_name(model, previous),
+        standard=t(f"ltx_model_{LTX_DEFAULT_MODEL}"),
+        good=t(f"ltx_model_{_GOOD_QUALITY_MODEL}"),
+        ratio=ltx_speed_ratio(model),
+    )
 
 
 @dataclass(frozen=True)
@@ -57,14 +101,30 @@ def read_install_state(
     )
 
 
-def card_unavailable_reason(vendor: AcceleratorVendor | None) -> str | None:
+def settings_install_state(directory: Path, settings: AppSettings) -> LtxInstallState:
+    """The install state with the VAE choice and model release of ``settings``: a queued video's
+    preset may choose other files than the settings panel shows."""
+    return read_install_state(
+        directory, settings.ltx_vae_encoder, settings.ltx_vae_decoder, settings.ltx_previous_models
+    )
+
+
+def card_unavailable_reason(vendor: AcceleratorVendor | None, *, gpu_runs_ltx: bool) -> str | None:
     """Locale key saying why the LTX card cannot be picked; ``vendor`` is None until the GPU is known.
+    ``gpu_runs_ltx``: what ``session_factory.ltx_unavailable_reason`` said of the GPU.
     Without model files LTX still runs as a trial."""
     if vendor is AcceleratorVendor.CPU:
         return "model_ltx_needs_nvidia"
+    if not gpu_runs_ltx:
+        return "model_ltx_needs_newer_amd" if vendor is AcceleratorVendor.AMD else "model_ltx_needs_nvidia"
     if system_requirements.old_linux_kernel_for_ltx() is not None:
         return "model_ltx_needs_newer_linux"
     return None
+
+
+def reason_text(reason: str) -> str:
+    """The text of a locale key saying why LTX cannot run; the kernel note quotes ``LTX_MIN_LINUX_KERNEL``."""
+    return t(reason, kernel=".".join(map(str, system_requirements.LTX_MIN_LINUX_KERNEL)))
 
 
 def trial_only(state: LtxInstallState) -> bool:
@@ -73,10 +133,16 @@ def trial_only(state: LtxInstallState) -> bool:
 
 
 def run_unavailable_reason(
-    state: LtxInstallState, model: LtxModelName, fast: bool, vendor: AcceleratorVendor | None, *, trial: bool
+    state: LtxInstallState,
+    model: LtxModelName,
+    fast: bool,
+    vendor: AcceleratorVendor | None,
+    *,
+    trial: bool,
+    gpu_runs_ltx: bool,
 ) -> str | None:
     """Locale key saying why LTX cannot restore right now with this variant."""
-    if (reason := card_unavailable_reason(vendor)) is not None:
+    if (reason := card_unavailable_reason(vendor, gpu_runs_ltx=gpu_runs_ltx)) is not None:
         return reason
     if trial:
         return None
@@ -129,6 +195,7 @@ class LtxModels:
         self._file_choice: tuple[LtxVaeName, LtxVaeName, bool] = ("auto", "auto", False)
         self.state = read_install_state(directory, *self._file_choice)
         self.percent: int | None = None
+        self.gpu_runs_ltx = True  # until the CUDA warm-up reports the GPU
 
     @property
     def downloading(self) -> bool:
@@ -140,15 +207,17 @@ class LtxModels:
             self._file_choice = (encoder, decoder, previous)
             self.state = read_install_state(self.directory, encoder, decoder, previous)
 
-    def ensure(self, model: LtxModelName, fast: bool, *, on_ready: Callable[[], None]) -> bool:
-        """True when the variant is installed, or the user agreed to download it and the
-        download started (``on_ready`` runs after it succeeds); False otherwise."""
+    def ensure(self, settings: AppSettings, *, on_ready: Callable[[], None]) -> bool:
+        """True when the LTX files ``settings`` choose are installed, or the user agreed to
+        download them and the download started (``on_ready`` runs after it succeeds); False otherwise."""
         from tkinter import messagebox
 
-        files = self.state.missing[(model, fast)]
+        state = settings_install_state(self.directory, settings)
+        model = settings.ltx_model
+        files = state.missing[(model, settings.ltx_fast)]
         if not files:
             return True
-        if self.downloading or not self.state.downloadable:
+        if self.downloading or not state.downloadable:
             return False
         mismatch = ltx_driver_mismatch()
         if mismatch is not None:
@@ -156,7 +225,7 @@ class LtxModels:
                 "ltx_driver_mismatch", path=mismatch.path, library=mismatch.library_version,
                 driver=mismatch.driver_version))
             return False
-        name = t(f"model_{model_key('ltx', model)}")
+        name = ltx_model_name(model, settings.ltx_previous_models)
         confirm_key = (
             "ltx_update_confirm" if any((self.directory / file.name).is_file() for file in files)
             else "ltx_download_confirm"
@@ -167,7 +236,7 @@ class LtxModels:
             return False
         self.percent = 0
         self._on_change()
-        sources = downloads.ltx_sources(downloads.mirror_preferred())
+        sources = ltx_sources(downloads.mirror_preferred())
         start_download(
             lambda progress: downloads.download_files(self.directory, list(files), progress, sources=sources),
             lambda percent: self._main_thread.post(lambda: self._set_percent(percent)),

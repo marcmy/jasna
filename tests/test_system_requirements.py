@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from jasna import accelerator, os_utils, system_requirements
+from jasna.nvidia_gpus import NvidiaGpu
 
 pytestmark = pytest.mark.usefixtures("nvidia_vendor")
 
@@ -200,7 +201,7 @@ def test_release_refuses_datacenter_gpus_it_cannot_build_engines_for(
     )
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
     monkeypatch.setattr(system_requirements, "is_frozen", lambda: frozen)
-    monkeypatch.setattr(system_requirements, "get_application_executable", lambda: str(tmp_path / "jasna"))
+    monkeypatch.setattr(os_utils, "get_application_executable", lambda: str(tmp_path / "jasna"))
 
     assert system_requirements.check_supported_gpu() == expected
 
@@ -210,6 +211,28 @@ def test_gpu_check_error_names_each_failure() -> None:
     assert "H100" in system_requirements.gpu_check_error(("datacenter_unsupported", "NVIDIA H100"))
     assert "gfx1103" in system_requirements.gpu_check_error(("arch_unsupported", "gfx1103"))
     assert "6.1" in system_requirements.gpu_check_error(("compute_too_low", 6, 1))
+
+
+_RTX = NvidiaGpu(uuid="GPU-1", name="NVIDIA GeForce RTX 4070 Ti", gpu_util=0, vram_util=0, vram_gb=12)
+
+
+@pytest.mark.parametrize(
+    ("rocm_build", "gpu_runs_ltx", "cards", "unused"),
+    [
+        (True, False, (_RTX,), "NVIDIA GeForce RTX 4070 Ti"),
+        (True, True, (_RTX,), None),
+        (True, False, (), None),
+        (False, False, (_RTX,), None),
+    ],
+    ids=["amd-build-beside-an-nvidia-card", "radeon-that-runs-ltx", "no-nvidia-card", "nvidia-build"],
+)
+def test_an_amd_build_on_a_gpu_without_ltx_names_the_nvidia_card_it_cannot_use(
+    monkeypatch, rocm_build, gpu_runs_ltx, cards, unused
+) -> None:
+    monkeypatch.setattr(system_requirements, "is_rocm_build", lambda: rocm_build)
+    monkeypatch.setattr(system_requirements, "read_nvidia_gpus", lambda timeout: cards)
+
+    assert system_requirements.unused_nvidia_card(gpu_runs_ltx=gpu_runs_ltx) == unused
 
 
 def _nvidia_smi_raises(cmd, **kwargs):
@@ -257,7 +280,7 @@ def test_check_ascii_install_path_fails_for_non_ascii(monkeypatch, tmp_path) -> 
 def test_check_ascii_install_path_uses_executable_when_frozen(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(system_requirements, "is_frozen", lambda: True)
     monkeypatch.setattr(system_requirements, "__file__", str(tmp_path / "プロジェクト" / "system_requirements.py"))
-    monkeypatch.setattr(system_requirements.sys, "executable", str(tmp_path / "jasna.exe"))
+    monkeypatch.setattr(os_utils, "get_application_executable", lambda: str(tmp_path / "jasna.exe"))
     assert system_requirements.check_ascii_install_path() == (True, str(tmp_path))
 
 

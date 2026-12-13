@@ -8,15 +8,17 @@ tests/test_ltx_vae_diffusion_gpu.py
 tests/test_ltx_vae_gpu.py
 
 # Need Triton: torch.compile, which Jasna leaves off without it,
-# and LTX, which stops with "needs triton" before the INT8 attention check these tests look at.
+# the architecture tables in the Triton kernels, and the LTX INT8 attention checks.
+tests/test_accelerator_kernel_backend.py::test_each_nvidia_architecture_in_a_gpu_table_is_decided_in_the_others
 tests/test_tensor_utils.py::test_compile_static_compiles_fp16_everywhere_and_bf16_from_sm80
-tests/test_ltx_transformer.py::test_compiled_functions_fail_instead_of_running_eager_past_the_recompile_limit
+tests/test_tensor_utils.py::test_compile_static_raises_the_recompile_limits_in_the_thread_that_runs_it
 tests/test_ltx_vae.py::test_decoder_blocks_compile_once_with_static_shapes
 tests/test_ltx_transformer.py::test_ltx_refuses_a_device_without_int8_attention
 tests/test_ltx_transformer.py::test_ltx_names_why_the_int8_attention_extension_did_not_load
 
 # Need TensorRT (NVIDIA only, installed in this job from pypi.nvidia.com).
 tests/test_rfdetr_postprocess.py::TestRfDetrCall::test_call_returns_detections
+tests/test_rfdetr_postprocess.py::TestRfDetrCall::test_discovery_keeps_the_best_scores_without_merging_masks
 tests/test_rfdetr_postprocess.py::TestRfDetrCall::test_dynamic_batch_model_pads_a_short_batch_and_returns_only_its_frames
 tests/test_rfdetr_postprocess.py::TestRfDetrCall::test_fixed_batch_model_pads_and_chunks
 tests/test_rfdetr_postprocess.py::TestRfDetrPreprocess::test_frames_are_resized_and_normalized_with_imagenet_statistics

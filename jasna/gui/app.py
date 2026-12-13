@@ -35,16 +35,23 @@ from jasna.gui.control_bar import ControlBar
 from jasna.gui.log_panel import LogPanel
 from jasna.gui.gui_logging import install_gui_logging
 from jasna.gui.processor import Processor, ProgressUpdate
-from jasna.user_settings import read_settings
+from jasna.user_settings import read_settings, setting
 from jasna.gui.queues import MainThreadCalls
 from jasna.gui import job_history, saved_queue, tray
 from jasna.gui.history_dialog import HistoryDialog
 from jasna.gui.gpu_support import GpuSupport, fit_to_gpu
 from jasna.gui.job_queue import queue_position
 from jasna.gui.models import AppSettings, JobItem, JobStatus, PresetManager, job_settings
-from jasna.gui.start_flow import StartBlock, StartBlocked, jobs_by_preset, read_ltx_license, start_blocker
+from jasna.gui.start_flow import (
+    StartBlock,
+    StartBlocked,
+    jobs_by_preset,
+    ltx_worker_starts_ahead,
+    read_ltx_license,
+    start_blocker,
+)
 from jasna.gui.validation import any_job_uses_ltx, job_is_resumable
-from jasna.gui.locales import get_locale, t
+from jasna.locales import get_locale, t
 from jasna.media.media_files import IMAGE_EXTENSIONS, file_dialog_patterns
 from jasna.gui.font_backend import (
     GuiFontBackendError,
@@ -59,7 +66,6 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_WINDOW_SIZE = (1320, 960)
 _MIN_WINDOW_SIZE = (900, 580)
-_SHUTDOWN_COUNTDOWN_SECONDS = 60
 _WINDHAWK_MODULE = "windhawk.dll"
 
 
@@ -108,6 +114,7 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._segment_editor = None
         self._closing_after_player = False
         self._queue_restored = False
+        self._saved_queue_lock = saved_queue.claim_saved_queue()
         self._preset_manager = PresetManager()
         self._staged_update = None
         self._run_settings: AppSettings | None = None
@@ -137,8 +144,9 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.after_idle(self._warn_if_installed_on_hard_disk)
         self.after_idle(self._warn_if_older_version_files_left)
         self.after_idle(self._start_update_check)
-        self.after_idle(update_worker.start_clean_finished_updates)
+        self.after_idle(self._start_check_last_update)
         self.after_idle(license_status.start_pc_license_refresh)
+        self.after_idle(self._start_ltx_worker_ahead)
 
         if self._preset_manager.get_system_check_passed_version() != __version__:
             self.after(100, lambda: self._show_system_check(quit_when_blocked=True))
@@ -259,6 +267,9 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
             on_log=self._on_processor_log,
             on_complete=self._on_processor_complete,
             on_resume_conflict=self._confirm_resume_restart,
+            on_segments_found=lambda job, segments: self._main_thread.post(
+                lambda: self._queue_panel.on_segments_saved(job, segments)
+            ),
         )
 
     def _confirm_resume_restart(self, directory):
@@ -311,14 +322,28 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
     def _start_cuda_warmup(self):
         system_checks.start_cuda_warmup(
-            lambda vendor, blackwell, frame_generation: self._main_thread.post(
-                lambda: self._set_gpu_support(vendor, blackwell, frame_generation)
+            lambda vendor, blackwell, frame_generation, runs_ltx: self._main_thread.post(
+                lambda: self._set_gpu_support(vendor, blackwell, frame_generation, runs_ltx)
             )
         )
 
-    def _set_gpu_support(self, vendor: AcceleratorVendor, blackwell: bool, frame_generation: bool) -> None:
+    def _set_gpu_support(
+        self, vendor: AcceleratorVendor, blackwell: bool, frame_generation: bool, runs_ltx: bool
+    ) -> None:
         self._gpu_support = GpuSupport(vendor, blackwell, frame_generation)
+        self._ltx_models.gpu_runs_ltx = runs_ltx
         self._settings_panel.set_gpu_support(vendor=vendor, blackwell=blackwell, frame_generation=frame_generation)
+        self._warn_if_nvidia_card_unused(runs_ltx)
+
+    def _warn_if_nvidia_card_unused(self, gpu_runs_ltx: bool) -> None:
+        card = system_requirements.unused_nvidia_card(gpu_runs_ltx=gpu_runs_ltx)
+        if card is None:
+            return
+        from tkinter import messagebox
+
+        message = t("wrong_build_warning_body", gpu=card)
+        self._log_panel.warning(message)
+        messagebox.showwarning(t("wrong_build_warning_title"), message, parent=self)
 
     def _presets_for_this_gpu(self) -> dict[str, AppSettings]:
         """Every preset as saved, with what this GPU cannot use set back like the settings panel does."""
@@ -343,7 +368,7 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._update_start_button_state()
 
     def _on_close_requested(self):
-        if read_settings().get("close_to_tray", False) and self._hide_to_tray(needs_menu=True):
+        if setting(read_settings(), "close_to_tray", False) and self._hide_to_tray(needs_menu=True):
             return
         self._request_quit()
 
@@ -375,6 +400,8 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 self._processor.join(timeout=5.0)
             self._save_queue()
         finally:
+            if self._saved_queue_lock is not None:
+                os.close(self._saved_queue_lock)
             self._tray.hide()
             self._stop_system_stats_poller()
             self._main_thread.close()
@@ -387,7 +414,10 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
         return True
 
     def _show_options(self):
-        OptionsDialog(self, tray.tray_support(), self._on_update_check_changed, self._nvidia_gpus)
+        OptionsDialog(
+            self, tray.tray_support(), self._on_update_check_changed, self._nvidia_gpus,
+            system_stats.working_gpu_uuid(),
+        )
 
     def _start_update_check(self):
         activation_worker.start_update_check(
@@ -397,7 +427,7 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
     def _update_check_ready(self, version, error):
         if error is not None:
             logger.warning("Could not check for a new version: %s", error)
-        self._header_bar.show_update(version if read_settings().get(update_check.ENABLED_SETTING, True) else None)
+        self._header_bar.show_update(version if setting(read_settings(), update_check.ENABLED_SETTING, True) else None)
 
     def _show_update(self, version: str):
         UpdateDialog(
@@ -407,6 +437,22 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
             is_processing=lambda: self._processor is not None and self._processor.is_running(),
             on_installed=self._close_for_update,
         )
+
+    def _start_check_last_update(self):
+        update_worker.start_check_last_update(
+            lambda version: self._main_thread.post(lambda: self._report_update_not_installed(version))
+        )
+
+    def _report_update_not_installed(self, version: str):
+        import webbrowser
+        from tkinter import messagebox
+
+        message = t("update_not_installed", version=version)
+        self._log_panel.warning(message)
+        if messagebox.askyesno(
+            t("update_not_installed_title"), f"{message}\n\n{t('update_open_release_page')}", icon="warning", parent=self
+        ):
+            webbrowser.open(update_check.release_page_url(version))
 
     def _close_for_update(self, folder: Path) -> bool:
         """Install the staged update when Jasna closes, and close it now; False when it stays open for now."""
@@ -420,7 +466,7 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
             self._header_bar.show_update(None)
 
     def _on_unmap(self, event):
-        if event.widget is self and self.state() == "iconic" and read_settings().get("minimize_to_tray", False):
+        if event.widget is self and self.state() == "iconic" and setting(read_settings(), "minimize_to_tray", False):
             self.after_idle(self._hide_to_tray)
 
     def _hide_to_tray(self, needs_menu: bool = False) -> bool:
@@ -477,6 +523,9 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
     def _restore_saved_queue(self):
         """Runs once the log panel shows logs, before anything may save over the saved queue."""
+        if self._saved_queue_lock is None:
+            logger.info("Another Jasna window keeps the saved queue; this window starts with an empty queue")
+            return
         self._queue_restored = True
         self._queue_panel.add_jobs(saved_queue.load_queue())
 
@@ -670,8 +719,8 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
             from jasna.gui.engine_preflight import first_run_warning, run_engine_preflight
 
             missing = list(dict.fromkeys(
-                requirement.key for _preset, run_settings, _jobs in runs
-                for requirement in run_engine_preflight(run_settings).missing
+                requirement.key for _preset, run_settings, run_jobs in runs
+                for requirement in run_engine_preflight(run_settings, run_jobs).missing
             ))
             if missing:
                 from tkinter import messagebox
@@ -768,7 +817,7 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         match blocked.block:
             case StartBlock.DOWNLOAD_LTX:
-                self._ltx_models.ensure(settings.ltx_model, settings.ltx_fast, on_ready=self._on_start)
+                self._ltx_models.ensure(settings, on_ready=self._on_start)
             case StartBlock.DOWNLOAD_DLSS5:
                 self._dlss5_runtime.ensure(on_ready=self._on_start)
             case StartBlock.LTX_LOCKED:
@@ -874,13 +923,33 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._update_start_button_state()
         self._enable_run_settings()
         self._queue_panel.set_running(False)
+        self._start_ltx_worker_ahead()
         if queue_finished:
             self._run_post_export_action()
+
+    def _start_ltx_worker_ahead(self):
+        """While the app is idle and the settings panel restores with a licensed LTX model, start
+        the LTX worker of a release build, so the first job or preview finds it running. It holds
+        no GPU memory until then; a job without LTX stops it (``LtxJob.open``)."""
+        # shortcut: checked at app start and after a queue, not when the model is switched to LTX
+        # in between; hook the settings change if that first job's wait gets reported.
+        if not is_frozen():
+            return
+        settings = self._settings_panel.get_settings()
+        if ltx_worker_starts_ahead(
+            settings,
+            ltx_ready=self._settings_panel.ltx_unavailable_reason_for(settings) is None,
+            ltx_license=lambda: read_ltx_license(self._ltx_models.directory, settings),
+        ):
+            from jasna.protection import start_ltx_worker_ahead
+
+            start_ltx_worker_ahead()
 
     def _run_post_export_action(self):
         from jasna.post_export_action import (
             POST_EXPORT_ACTION_NONE,
             POST_EXPORT_ACTION_SHUTDOWN,
+            SHUTDOWN_COUNTDOWN_SECONDS,
             run_post_export_action_safely,
         )
 
@@ -889,11 +958,11 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
         if action == POST_EXPORT_ACTION_NONE:
             return
         if action == POST_EXPORT_ACTION_SHUTDOWN:
-            self._log_panel.info(f"Shutting down in {_SHUTDOWN_COUNTDOWN_SECONDS} seconds")
+            self._log_panel.info(f"Shutting down in {SHUTDOWN_COUNTDOWN_SECONDS} seconds")
             self._show_from_tray()
             ShutdownCountdownDialog(
                 self,
-                _SHUTDOWN_COUNTDOWN_SECONDS,
+                SHUTDOWN_COUNTDOWN_SECONDS,
                 on_expired=lambda: run_post_export_action_safely(action, "", self._log_panel.error),
                 on_cancelled=lambda: self._log_panel.info("Shutdown cancelled by user"),
             )

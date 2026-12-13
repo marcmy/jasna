@@ -270,7 +270,7 @@ class Block::Impl {
                      const at::Tensor& k_norm, const at::Tensor& cross_q_norm, const at::Tensor& scale_shift_table,
                      const at::Tensor& x, const at::Tensor& block_rows, const at::Tensor& prompt_key,
                      const at::Tensor& prompt_value, const at::Tensor& rope_cos, const at::Tensor& rope_sin,
-                     int64_t cta_k, bool skip_self_attention) {
+                     int64_t cta_k, int64_t prompt_cta_k, bool skip_self_attention) {
     c10::cuda::CUDAGuard guard(x.device());
     TORCH_CHECK(linear_tensors.size() == LinearCount * 4, "expected 4 tensors for each of ", LinearCount, " linears");
     std::vector<Linear> w;
@@ -289,12 +289,15 @@ class Block::Impl {
     at::Tensor v = linear(attn_in, w[SelfV]);
     at::Tensor attention;  // (rows, heads, head_dim) view
     const int64_t heads = config_.heads, head_dim = dim / heads;
+    // fp32 prompt keys/values (transformer.prompt_attention_dtype on GPUs without fast fp16) run both attentions
+    // in fp32
+    const bool fp32 = prompt_key.scalar_type() == at::kFloat;
     if (skip_self_attention) {
       attention = v.view({rows, heads, head_dim});
     } else {
       attention = normed_self_attention([&] { return linear(attn_in, w[SelfQ]); },
                                         [&] { return linear(attn_in, w[SelfK]); }, v, q_norm, k_norm, rope_cos,
-                                        rope_sin, cta_k);
+                                        rope_sin, cta_k, fp32);
     }
     // NVFP4 adds each attention residual in the pass that modulates the sum for the next linears
     at::Tensor h;
@@ -309,21 +312,22 @@ class Block::Impl {
 
     // gated prompt cross-attention
 #ifdef USE_ROCM
+    TORCH_CHECK(prompt_cta_k == kHipAttentionCtaK, "AMD INT8 attention runs ", kHipAttentionCtaK, "-key tiles");
     const at::Tensor cross = normed_cross_attention(linear(query, w[CrossQ]), cross_q_norm, prompt_key, prompt_value);
 #else
-    // in the prompt key/value dtype; project_gated takes fp16 attention as it is
-    const at::Tensor q = at::empty({rows, dim}, x.options().dtype(prompt_key.scalar_type()));
+    // in the prompt key/value dtype (norm_rope writes fp32 queries as bf16 first); project_gated takes fp16
+    // attention as it is, fp32 attention as bf16
+    const at::Tensor q = at::empty({rows, dim}, x.options().dtype(fp32 ? at::kBFloat16 : prompt_key.scalar_type()));
     norm_rope(linear(query, w[CrossQ]), cross_q_norm, nullptr, nullptr, q, head_dim, config_.eps);
     at::Tensor cross;
-    if (int8_prompt_attention(x)) {
+    if (!fp32 && config_.int8_prompt_attention) {
       const auto token_major = [&](const at::Tensor& t) { return t[0].transpose(0, 1).reshape({t.size(2), dim}); };
-      const int64_t keys = prompt_key.size(2);
-      const int64_t cta_k = head_dim >= 128 && keys > 1024 ? 128 : 64;  // kernel_policy.attention_key_tile
-      cross = this->attention(q, token_major(prompt_key), token_major(prompt_value), heads, head_dim, cta_k);
+      cross = this->attention(q, token_major(prompt_key), token_major(prompt_value), heads, head_dim, prompt_cta_k);
     } else {
-      const at::Tensor q_heads = q.view({1, rows, heads, head_dim}).transpose(1, 2);
+      const at::Tensor q_heads = q.view({1, rows, heads, head_dim}).transpose(1, 2).to(prompt_key.scalar_type());
       cross = at::scaled_dot_product_attention(q_heads, prompt_key, prompt_value)[0].transpose(0, 1);
     }
+    if (fp32) cross = cross.to(at::kBFloat16);
 #endif
     // feed-forward with gated residual, quantized or modulated over all rows, then in row chunks
     if (fp4) {
@@ -353,6 +357,7 @@ class Block::Impl {
 #else
     const int Lq = static_cast<int>(queries), Lk = static_cast<int>(keys), H = static_cast<int>(heads),
               D = static_cast<int>(head_dim);
+    TORCH_CHECK(cta_k == 64 || cta_k == 128, "INT8 attention runs 64- or 128-key tiles");
     const int64_t padded = cdiv(Lk, cta_k) * cta_k;
     const auto i8 = q.options().dtype(at::kChar), f32 = q.options().dtype(at::kFloat);
     const at::Tensor q_int8 = at::empty({1, H, Lq, D}, i8), k_int8 = at::empty({1, H, Lk, D}, i8);
@@ -384,11 +389,11 @@ class Block::Impl {
 
   // attention of the q/k projections (rows, heads * head_dim) after norm_rope, each projection
   // made when it is normalized; on AMD the norm runs inside comfy-kitchen's Q/K quantization
-  // (norm_rope_quant.h), with the same result.
+  // (norm_rope_quant.h), with the same result. fp32 (NVIDIA): SDPA of the bf16 q/k/v widened to fp32.
   template <class ProjectQ, class ProjectK>
   at::Tensor normed_self_attention(const ProjectQ& q_projection, const ProjectK& k_projection, const at::Tensor& v,
                                    const at::Tensor& q_norm, const at::Tensor& k_norm, const at::Tensor& rope_cos,
-                                   const at::Tensor& rope_sin, int64_t cta_k) {
+                                   const at::Tensor& rope_sin, int64_t cta_k, bool fp32) {
     const int64_t rows = v.size(0), heads = config_.heads, head_dim = v.size(1) / heads;
 #ifdef USE_ROCM
     TORCH_CHECK(cta_k == kHipAttentionCtaK, "AMD INT8 attention runs ", kHipAttentionCtaK, "-key tiles");
@@ -408,13 +413,21 @@ class Block::Impl {
     const at::Tensor q = at::empty_like(v), k = at::empty_like(v);
     norm_rope(q_projection(), q_norm, &rope_cos, &rope_sin, q, head_dim, config_.eps);
     norm_rope(k_projection(), k_norm, &rope_cos, &rope_sin, k, head_dim, config_.eps);
-    return attention(q, k, v, heads, head_dim, cta_k);
+    if (!fp32) return attention(q, k, v, heads, head_dim, cta_k);
+    const auto fp32_heads = [&](const at::Tensor& t) {
+      return t.view({1, rows, heads, head_dim}).transpose(1, 2).to(at::kFloat);
+    };
+    return at::scaled_dot_product_attention(fp32_heads(q), fp32_heads(k), fp32_heads(v))[0].transpose(0, 1).to(
+        at::kBFloat16);
 #endif
   }
 
   std::pair<at::Tensor, at::Tensor> prompt_key_value(
       const std::vector<std::optional<at::Tensor>>& linear_tensors, const at::Tensor& cross_k_norm,
-      const at::Tensor& prompt_scale_shift_table, const at::Tensor& prompt_rows, const at::Tensor& context) {
+      const at::Tensor& prompt_scale_shift_table, const at::Tensor& prompt_rows, const at::Tensor& context,
+      at::ScalarType dtype) {
+    TORCH_CHECK(dtype == at::kBFloat16 || dtype == at::kHalf || dtype == at::kFloat,
+                "prompt keys/values are bf16, fp16 or fp32");
     std::vector<Linear> w;
     for (int i = 0; i < LinearCount; ++i) w.push_back(Linear::from(linear_tensors, i));
     const at::Tensor kv = prompt_scale_shift_table.unsqueeze(0).unsqueeze(0) + prompt_rows;
@@ -424,7 +437,6 @@ class Block::Impl {
     const int64_t dim = input.size(-1), heads = config_.heads, head_dim = dim / heads;
     const at::Tensor key = at::empty({input.size(1), dim}, input.options());
     norm_rope(linear(prepared, w[CrossK]), cross_k_norm, nullptr, nullptr, key, head_dim, config_.eps);
-    const at::ScalarType dtype = prompt_attention_dtype(context);
     return {key.view({1, input.size(1), heads, head_dim}).transpose(1, 2).to(dtype),
             linear(prepared, w[CrossV]).view({1, input.size(1), heads, head_dim}).transpose(1, 2).to(dtype)};
   }
@@ -550,16 +562,6 @@ class Block::Impl {
     return p;
   }
 #endif
-
-  // tensor_utils.half_dtype: no fused attention kernel takes bf16 before SM 8.0.
-  static at::ScalarType prompt_attention_dtype(const at::Tensor& context) {
-    return at::cuda::getDeviceProperties(context.get_device())->major < 8 ? at::kHalf : at::kBFloat16;
-  }
-
-  // kernel_policy.int8_cross_attention on NVIDIA: INT8 is twice cuDNN's bf16 speed on an RTX 5090
-  static bool int8_prompt_attention(const at::Tensor& x) {
-    return at::cuda::getDeviceProperties(x.get_device())->major >= 12;
-  }
 
  private:
   enum class Kind { Int8, Fp4, Dense };
@@ -866,9 +868,10 @@ at::Tensor Block::forward(const std::vector<std::optional<at::Tensor>>& linear_t
                           const at::Tensor& k_norm, const at::Tensor& cross_q_norm,
                           const at::Tensor& scale_shift_table, const at::Tensor& x, const at::Tensor& block_rows,
                           const at::Tensor& prompt_key, const at::Tensor& prompt_value, const at::Tensor& rope_cos,
-                          const at::Tensor& rope_sin, int64_t cta_k, bool skip_self_attention) {
+                          const at::Tensor& rope_sin, int64_t cta_k, int64_t prompt_cta_k,
+                          bool skip_self_attention) {
   return impl_->forward(linear_tensors, q_norm, k_norm, cross_q_norm, scale_shift_table, x, block_rows, prompt_key,
-                        prompt_value, rope_cos, rope_sin, cta_k, skip_self_attention);
+                        prompt_value, rope_cos, rope_sin, cta_k, prompt_cta_k, skip_self_attention);
 }
 at::Tensor Block::attention(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, int64_t heads,
                             int64_t head_dim, int64_t cta_k) {
@@ -876,14 +879,16 @@ at::Tensor Block::attention(const at::Tensor& q, const at::Tensor& k, const at::
 }
 at::Tensor Block::normed_self_attention(const at::Tensor& q_projection, const at::Tensor& k_projection,
                                         const at::Tensor& v, const at::Tensor& q_norm, const at::Tensor& k_norm,
-                                        const at::Tensor& rope_cos, const at::Tensor& rope_sin, int64_t cta_k) {
+                                        const at::Tensor& rope_cos, const at::Tensor& rope_sin, int64_t cta_k,
+                                        bool fp32) {
   return impl_->normed_self_attention([&] { return q_projection; }, [&] { return k_projection; }, v, q_norm, k_norm,
-                                      rope_cos, rope_sin, cta_k);
+                                      rope_cos, rope_sin, cta_k, fp32);
 }
 std::pair<at::Tensor, at::Tensor> Block::prompt_key_value(
     const std::vector<std::optional<at::Tensor>>& linear_tensors, const at::Tensor& cross_k_norm,
-    const at::Tensor& prompt_scale_shift_table, const at::Tensor& prompt_rows, const at::Tensor& context) {
-  return impl_->prompt_key_value(linear_tensors, cross_k_norm, prompt_scale_shift_table, prompt_rows, context);
+    const at::Tensor& prompt_scale_shift_table, const at::Tensor& prompt_rows, const at::Tensor& context,
+    at::ScalarType dtype) {
+  return impl_->prompt_key_value(linear_tensors, cross_k_norm, prompt_scale_shift_table, prompt_rows, context, dtype);
 }
 
 }  // namespace jasna_ltx

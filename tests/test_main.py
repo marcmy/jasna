@@ -5,24 +5,34 @@ import signal
 import subprocess
 import sys
 from contextlib import contextmanager, nullcontext
+from dataclasses import fields
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from factories import cli_args, cli_environment, cli_image_models, run_cli, write_test_image
-from jasna.cli_parser import build_parser
-from jasna.main import batch_size_from_args, stop_on_termination_signals
+from conftest import requires_gpu
+from factories import (
+    BrightnessDetector,
+    cli_args,
+    cli_environment,
+    cli_image_models,
+    cli_video_job,
+    run_cli,
+    write_scene_source,
+    write_test_image,
+)
+from jasna.cli_parser import batch_size_from_args, build_parser
+from jasna.main import _limit_cuda_to_device, stop_on_termination_signals
 from jasna.media.probe import UnsupportedVideoError
 from jasna.pipeline import NoFramesWrittenError
 from jasna.post_export_action import PostExportVideoCommandError
-from jasna.restorer.denoise import DenoiseStrength
 
 pytestmark = pytest.mark.usefixtures("nvidia_vendor")
 
 
 def _config(tmp_path, *extra):
-    return run_cli(cli_args(tmp_path, *extra)).call_args.kwargs["config"]
+    return cli_video_job(cli_args(tmp_path, *extra))[0]
 
 
 def _model_args(tmp_path) -> list[str]:
@@ -36,6 +46,16 @@ def _folder_args(tmp_path, names, *extra, output=None) -> list[str]:
     for name in names:
         (folder / name).touch()
     return ["--input", str(folder), "--output", str(output or tmp_path / "out"), *_model_args(tmp_path), *extra]
+
+
+def test_amd_build_keeps_the_device_index(monkeypatch):
+    import torch
+
+    monkeypatch.setattr(torch.version, "hip", "7.15.26333")
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+    assert _limit_cuda_to_device("cuda:1") == "cuda:1"
+    assert "CUDA_VISIBLE_DEVICES" not in os.environ
 
 
 def test_benchmark_flag_runs_the_benchmark_instead_of_a_job():
@@ -139,11 +159,35 @@ def test_cli_warns_only_when_the_chosen_detection_model_is_missing(tmp_path, cap
     assert ("not found in model_weights" in capsys.readouterr().out) is warns
 
 
-def test_denoise_option_reaches_the_restoration_pipeline(tmp_path):
-    with patch("jasna.restorer.restoration_pipeline.RestorationPipeline") as restoration_pipeline:
-        run_cli(cli_args(tmp_path, "--denoise", "high"))
+@pytest.mark.parametrize(
+    ("args", "changed"),
+    [
+        (["--denoise", "high"], {"denoise_strength": "high"}),
+        (["--no-compile-basicvsrpp"], {"compile_basicvsrpp": False}),
+        (["--codec", "AV1"], {"codec": "av1", "encoder_settings": {"cq": 35}}),
+        (["--upscale", "span", "--upscale-height", "1200"], {"upscale_model": "span", "upscale_height": 1200}),
+        (["--output", "-"], {"encoder_vendor": "cpu", "encoder_settings": {}}),
+        (["--split-encode"], {"split_encode": True}),
+        (["--restoration-model-name", "ltx"], {"restoration_model_name": "ltx"}),
+        (["--restoration-model-name", "ltx", "--ltx-auto-split", "0"],
+         {"restoration_model_name": "ltx", "ltx_auto_split_percent": None}),
+        (["--restoration-model-name", "ltx", "--secondary-restoration", "rtx-super-res"],
+         {"restoration_model_name": "ltx", "secondary_restoration": "rtx-super-res"}),
+        (["--restoration-model-name", "ltx", "--ltx-auto-split", "10", "--fmp4", "--secondary-restoration",
+          "rtx-super-res", "--denoise", "low", "--no-compile-basicvsrpp"],
+         {"restoration_model_name": "ltx", "ltx_auto_split_percent": 10.0, "fmp4": True,
+          "secondary_restoration": "rtx-super-res", "denoise_strength": "low", "compile_basicvsrpp": False}),
+    ],
+    ids=["denoise", "no-compile", "codec-any-case", "upscale-height", "stdout", "split-encode", "ltx",
+         "ltx-auto-split-off", "ltx-secondary", "ltx-auto-split"],
+)
+def test_options_change_only_their_own_settings_of_the_job(tmp_path, args, changed):
+    default, job = _config(tmp_path), _config(tmp_path, *args)
 
-    assert restoration_pipeline.call_args.kwargs["denoise_strength"] is DenoiseStrength.HIGH
+    assert {
+        field.name: getattr(job, field.name) for field in fields(job)
+        if getattr(job, field.name) != getattr(default, field.name)
+    } == changed
 
 
 @pytest.mark.parametrize(
@@ -212,14 +256,6 @@ def test_log_level_sets_the_logging_level(tmp_path):
         assert logging.getLogger().level == logging.DEBUG
 
 
-def test_disabling_basicvsrpp_compile_skips_its_engine(tmp_path):
-    with cli_environment(), patch("jasna.engine_compiler.ensure_engines_compiled") as compiled, \
-            patch("sys.argv", ["jasna", *cli_args(tmp_path, "--no-compile-basicvsrpp")]):
-        from jasna.main import main
-        main()
-    assert compiled.call_args.args[0].basicvsrpp is False
-
-
 @pytest.mark.parametrize("failure", [None, RuntimeError("boom")])
 def test_the_session_is_closed_after_the_job(tmp_path, failure):
     pipeline = MagicMock()
@@ -252,6 +288,7 @@ def test_a_video_that_cannot_be_restored_exits_1_with_its_reason(tmp_path, capsy
 
 
 def test_a_model_the_license_lacks_exits_1_with_its_message_and_no_traceback(tmp_path, capsys):
+    pytest.importorskip("jasna.protection.license_store")
     from jasna.protection import ModelNotLicensedError
 
     pipeline = MagicMock()
@@ -262,6 +299,22 @@ def test_a_model_the_license_lacks_exits_1_with_its_message_and_no_traceback(tmp
 
     assert exit_info.value.code == 1
     assert capsys.readouterr().err.splitlines()[-1:] == ["Your key does not include 'ltx-2.5-v4'."]
+
+
+def test_a_cli_job_whose_jasna_file_an_antivirus_blocked_names_it_with_what_to_do(tmp_path, capsys):
+    from jasna.license_api import InstalledFileBlocked
+    from jasna.locales import t
+
+    class BlockedFile(InstalledFileBlocked):
+        path = "/opt/jasna/python_extensions/_bisect.so"
+
+    pipeline = MagicMock()
+    pipeline.run.side_effect = BlockedFile()
+    with pytest.raises(SystemExit) as exit_info:
+        run_cli(cli_args(tmp_path), pipeline=pipeline)
+
+    assert exit_info.value.code == 1
+    assert t("ltx_file_blocked", path=BlockedFile.path) in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------
@@ -327,6 +380,22 @@ def test_folder_video_progress_counts_images_too(tmp_path, capsys):
     assert "[2/2] Processing clip.mp4 -> clip_out.mp4" in printed
 
 
+def test_a_folder_is_refused_before_its_images_when_the_gpu_cannot_generate_frames(tmp_path, capsys):
+    argv = _folder_args(tmp_path, ["clip.mp4"], "--frame-generation", "2x")
+    write_test_image(tmp_path / "in" / "photo.png")
+    with (
+        cli_image_models(),
+        patch("jasna.accelerator.supports_frame_generation", return_value=False),
+        pytest.raises(SystemExit) as exit_info,
+    ):
+        run_cli(argv)
+
+    assert exit_info.value.code == 2
+    captured = capsys.readouterr()
+    assert "Frame generation needs an NVIDIA RTX 40-series or newer GPU" in captured.err
+    assert "Processing" not in captured.out
+
+
 def test_post_export_video_command_failure_continues_folder_and_exits_1(tmp_path, capsys):
     command = MagicMock(side_effect=[PostExportVideoCommandError("exit code 7"), None])
     with (
@@ -340,35 +409,52 @@ def test_post_export_video_command_failure_continues_folder_and_exits_1(tmp_path
     assert "Error post-processing a.mp4" in capsys.readouterr().out
 
 
-def test_unsupported_video_is_skipped_and_the_folder_continues(tmp_path, capsys):
-    rejected, restored = MagicMock(), MagicMock()
-    rejected.run.side_effect = UnsupportedVideoError("yuv422 unsupported")
-
-    with cli_environment() as pipeline_cls, patch("sys.argv", ["jasna", *_folder_args(tmp_path, ["a_vr.mp4", "b_clip.mp4"])]):
-        pipeline_cls.side_effect = [rejected, restored]
-        from jasna.main import main
-        main()
-
-    restored.run.assert_called_once()
-    assert "Error processing a_vr.mp4: yuv422 unsupported" in capsys.readouterr().out
-
-
-def test_a_video_without_readable_frames_fails_the_folder_after_the_rest(tmp_path, capsys):
-    unreadable, restored = MagicMock(), MagicMock()
-    unreadable.run.side_effect = NoFramesWrittenError()
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (UnsupportedVideoError("yuv422 unsupported"), "Error processing a.mp4: yuv422 unsupported"),
+        (NoFramesWrittenError(), "Error processing a.mp4: No video frames could be read"),
+    ],
+    ids=["unsupported", "no-readable-frames"],
+)
+def test_a_video_that_cannot_be_processed_fails_the_folder_after_the_rest(tmp_path, capsys, error, message):
+    failing, restored = MagicMock(), MagicMock()
+    failing.run.side_effect = error
 
     with (
         cli_environment() as pipeline_cls,
         patch("sys.argv", ["jasna", *_folder_args(tmp_path, ["a.mp4", "b.mp4"])]),
         pytest.raises(SystemExit) as exit_info,
     ):
-        pipeline_cls.side_effect = [unreadable, restored]
+        pipeline_cls.side_effect = [failing, restored]
         from jasna.main import main
         main()
 
     assert exit_info.value.code == 1
     restored.run.assert_called_once()
-    assert "Error processing a.mp4: No video frames could be read" in capsys.readouterr().out
+    assert message in capsys.readouterr().out
+
+
+@requires_gpu
+def test_segments_auto_on_a_folder_plans_each_video_and_skips_one_without_mosaics(tmp_path, capsys):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    write_scene_source(folder / "a.mp4", [("black", 2), ("white", 2), ("black", 2)])
+    write_scene_source(folder / "b.mp4", [("white", 1), ("black", 3)])
+    write_scene_source(folder / "c.mp4", [("black", 2)])
+    argv = [
+        "--input", str(folder), "--output", str(tmp_path / "out"), *_model_args(tmp_path),
+        "--segments", "auto", "--detection-score-threshold", "0.5",
+    ]
+    with patch("jasna.session_factory.build_compiled_detection_model", return_value=BrightnessDetector()):
+        pipeline_cls = run_cli(argv)
+
+    planned = {
+        call.kwargs["input_video"].name: [(segment.start, segment.end) for segment in call.kwargs["segments"]]
+        for call in pipeline_cls.call_args_list
+    }
+    assert planned == {"a.mp4": [pytest.approx((2.0, 4.0))], "b.mp4": [pytest.approx((0.0, 1.0))]}
+    assert "Skipped c.mp4: no mosaics found" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------

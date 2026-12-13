@@ -9,18 +9,22 @@ stack into batched ``scaled_dot_product_attention`` calls with one additive mask
 
 from __future__ import annotations
 
+import functools
 import math
 
 import torch
 from torch.nn import functional
 
-# Element budget for one tile's [Nq, Nk] attention mask (bounds the mask
-# allocation and, on CPU, the math-backend score materialization). CUDA uses a
-# smaller one: smaller tiles waste fewer masked scores (fastest on an RTX 2080 Ti).
+# Element budget for one CPU tile's [Nq, Nk] attention mask (bounds the mask allocation and the
+# math-backend score materialization).
 NA_SCORE_BUDGET = 2**25
-NA_CUDA_SCORE_BUDGET = 2**21
-# Element budget for the stacked K/V copies of one batched SDPA call on CUDA: as fast as
-# 2**28 on an RTX 2080 Ti and ~0.6 GiB lower decode peak, which small cards need.
+# CUDA query tile (T, H, W): small tiles waste few masked scores and keep each tile's K/V window cheap
+# to gather (fastest of 24 shapes on an RTX 2080 Ti, where 4x4x4 is 4-7 % slower).
+NA_CUDA_QUERY_TILE = (8, 4, 4)
+# fp32 calls (GTX 16 decodes) take 4x4x4: 2.4-3.5 % faster than 8x4x4 on a GTX 1660 Super, smaller tiles slower.
+NA_CUDA_FP32_QUERY_TILE = (4, 4, 4)
+# Element budget for the stacked K/V copies of one batched SDPA call on CUDA. On an RTX 2080 Ti, 2**27
+# decodes 3 % faster for a 0.2 GiB higher peak and 2**28 5 % faster for 0.6 GiB, which small cards lack.
 NA_KV_STACK_BUDGET = 2**26
 
 
@@ -65,7 +69,7 @@ def _group_mask(
     for starts, ends in rel_bounds:
         st = torch.tensor(starts, device=device)
         en = torch.tensor(ends, device=device)
-        kj = torch.arange(int(en.max()), device=device)
+        kj = torch.arange(max(ends), device=device)
         bools.append((kj[None, :] >= st[:, None]) & (kj[None, :] < en[:, None]))
     visible = (
         bools[0][:, None, None, :, None, None]
@@ -79,20 +83,43 @@ def _group_mask(
     return mask.reshape(1, 1, nq, nk)
 
 
-def na3d(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, kernel_size: tuple[int, int, int], query_w_start: int
-) -> torch.Tensor:
-    """3D neighborhood attention over ``(B, T, H, W, NH, HD)`` K/V; Q must already be scaled and
-    holds the queries of W columns ``[query_w_start, query_w_start + q.shape[3])``."""
-    batch, t, h, w, nh, hd = k.shape
-    query_w_stop = query_w_start + q.shape[3]
-    dims = (t, h, w)
-    kernels = [min(k_, d) for k_, d in zip(kernel_size, dims, strict=True)]
-    device = q.device
+def _box_offsets(extent: tuple[int, int, int], grid: tuple[int, int]) -> torch.Tensor:
+    """Row-major token offsets of a box of size ``extent`` in a flattened ``(T, H, W)`` grid (``grid`` = H, W)."""
+    height, width = grid
+    return (
+        torch.arange(extent[0])[:, None, None] * (height * width)
+        + torch.arange(extent[1])[None, :, None] * width
+        + torch.arange(extent[2])[None, None, :]
+    ).flatten()
 
+
+def _box_bases(origins: list[tuple[int, int, int]], grid: tuple[int, int]) -> torch.Tensor:
+    """Flattened token index of each box origin ``(t, h, w)`` in a ``(T, H, W)`` grid (``grid`` = H, W)."""
+    height, width = grid
+    return torch.tensor([(t0 * height + h0) * width + w0 for t0, h0, w0 in origins])
+
+
+TilePlan = tuple[tuple[torch.Tensor, int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], ...]
+
+
+def _build_plan(
+    dims: tuple[int, int, int],
+    kernels: tuple[int, int, int],
+    query_w_start: int,
+    query_w: int,
+    query_tile: tuple[int, int, int],
+    stack_budget: int,
+    key_row_elements: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> TilePlan:
+    """Per tile-geometry group: its additive mask, how many tiles one SDPA call stacks (``stack_budget``
+    0 = one), and the flattened token index of each query tile's and K/V window's origin with the offsets
+    of the tokens inside them."""
+    t, h, w = dims
+    query_w_stop = query_w_start + query_w
     bounds = [_window_bounds(d, k_) for d, k_ in zip(dims, kernels, strict=True)]
-    budget = NA_CUDA_SCORE_BUDGET if device.type == "cuda" else NA_SCORE_BUDGET
-    tile_t, tile_h, tile_w = _pick_tiles((t, h, q.shape[3]), kernels, budget)
+    tile_t, tile_h, tile_w = query_tile
 
     groups: dict[
         tuple[
@@ -100,57 +127,85 @@ def na3d(
             tuple[tuple[int, ...], tuple[int, ...]],
             tuple[tuple[int, ...], tuple[int, ...]],
         ],
-        list[tuple[tuple[slice, slice, slice], tuple[slice, slice, slice]]],
+        list[tuple[tuple[int, int, int], tuple[int, int, int]]],
     ] = {}
     for t0 in range(0, t, tile_t):
         t1 = min(t0 + tile_t, t)
-        rt0, rt1 = bounds[0][0][t0], bounds[0][1][t1 - 1]
+        rt0 = bounds[0][0][t0]
         rel_t = (
             tuple(s - rt0 for s in bounds[0][0][t0:t1]),
             tuple(e - rt0 for e in bounds[0][1][t0:t1]),
         )
         for h0 in range(0, h, tile_h):
             h1 = min(h0 + tile_h, h)
-            rh0, rh1 = bounds[1][0][h0], bounds[1][1][h1 - 1]
+            rh0 = bounds[1][0][h0]
             rel_h = (
                 tuple(s - rh0 for s in bounds[1][0][h0:h1]),
                 tuple(e - rh0 for e in bounds[1][1][h0:h1]),
             )
             for w0 in range(query_w_start, query_w_stop, tile_w):
                 w1 = min(w0 + tile_w, query_w_stop)
-                rw0, rw1 = bounds[2][0][w0], bounds[2][1][w1 - 1]
+                rw0 = bounds[2][0][w0]
                 rel_w = (
                     tuple(s - rw0 for s in bounds[2][0][w0:w1]),
                     tuple(e - rw0 for e in bounds[2][1][w0:w1]),
                 )
-                groups.setdefault((rel_t, rel_h, rel_w), []).append(
-                    (
-                        (slice(t0, t1), slice(h0, h1), slice(w0 - query_w_start, w1 - query_w_start)),
-                        (slice(rt0, rt1), slice(rh0, rh1), slice(rw0, rw1)),
-                    )
-                )
+                groups.setdefault((rel_t, rel_h, rel_w), []).append(((t0, h0, w0 - query_w_start), (rt0, rh0, rw0)))
 
-    out = torch.empty(q.shape, device=device, dtype=v.dtype)
+    plan = []
     for rel, tiles in groups.items():
-        mask = _group_mask(rel, q.dtype, device)
-        nq, nk = mask.shape[2], mask.shape[3]
-        g_max = max(1, NA_KV_STACK_BUDGET // max(1, batch * nh * nk * hd * 2)) if device.type == "cuda" else 1
-        qs0, _ = tiles[0]
-        tq = qs0[0].stop - qs0[0].start
-        th = qs0[1].stop - qs0[1].start
-        tw = qs0[2].stop - qs0[2].start
-        for c0 in range(0, len(tiles), g_max):
-            chunk = tiles[c0 : c0 + g_max]
-            g = len(chunk)
-            q_s = torch.stack([q[:, qs[0], qs[1], qs[2]] for qs, _ in chunk])
-            k_s = torch.stack([k[:, rs[0], rs[1], rs[2]] for _, rs in chunk])
-            v_s = torch.stack([v[:, rs[0], rs[1], rs[2]] for _, rs in chunk])
-            q_s = q_s.permute(0, 1, 5, 2, 3, 4, 6).reshape(g * batch, nh, nq, hd)
-            k_s = k_s.permute(0, 1, 5, 2, 3, 4, 6).reshape(g * batch, nh, nk, hd)
-            v_s = v_s.permute(0, 1, 5, 2, 3, 4, 6).reshape(g * batch, nh, nk, hd)
-            o = functional.scaled_dot_product_attention(q_s, k_s, v_s, attn_mask=mask, scale=1.0)
-            o = o.view(g, batch, nh, tq, th, tw, hd).permute(0, 1, 3, 4, 5, 2, 6)
-            for i, (qs, _) in enumerate(chunk):
-                out[:, qs[0], qs[1], qs[2]] = o[i]
+        mask = _group_mask(rel, dtype, device)
+        g_max = max(1, stack_budget // max(1, key_row_elements * mask.shape[3]))
+        query_box = tuple(len(starts) for starts, _ in rel)
+        key_box = tuple(max(ends) for _, ends in rel)
+        plan.append((
+            mask,
+            g_max,
+            _box_bases([qo for qo, _ in tiles], (h, query_w)).to(device),
+            _box_offsets(query_box, (h, query_w)).to(device),
+            _box_bases([ko for _, ko in tiles], (h, w)).to(device),
+            _box_offsets(key_box, (h, w)).to(device),
+        ))
+    return tuple(plan)
 
-    return out
+
+# The decoder repeats a few call geometries in every block; a CPU plan's masks are too big to keep.
+_cached_plan = functools.lru_cache(maxsize=16)(_build_plan)
+
+
+def na3d(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, kernel_size: tuple[int, int, int], query_w_start: int
+) -> torch.Tensor:
+    """3D neighborhood attention over ``(B, T, H, W, NH, HD)`` K/V; Q must already be scaled and
+    holds the queries of W columns ``[query_w_start, query_w_start + q.shape[3])``."""
+    batch, t, h, w, nh, hd = k.shape
+    dims = (t, h, w)
+    kernels = tuple(min(k_, d) for k_, d in zip(kernel_size, dims, strict=True))
+    device = q.device
+    on_cuda = device.type == "cuda"
+    if not on_cuda:
+        query_tile = tuple(_pick_tiles((t, h, q.shape[3]), list(kernels), NA_SCORE_BUDGET))
+    else:
+        query_tile = NA_CUDA_FP32_QUERY_TILE if q.dtype == torch.float32 else NA_CUDA_QUERY_TILE
+    plan = (_cached_plan if on_cuda else _build_plan)(
+        dims, kernels, query_w_start, q.shape[3], query_tile, NA_KV_STACK_BUDGET if on_cuda else 0,
+        batch * nh * hd * 2, q.dtype, device,
+    )
+
+    # Tokens flattened so that one gather per call collects every stacked tile's Q and K/V and one
+    # scatter places its outputs.
+    q_rows, k_rows, v_rows = (x.reshape(batch, -1, nh, hd) for x in (q, k, v))
+    out = torch.empty(q_rows.shape, device=device, dtype=v.dtype)
+    for mask, g_max, q_bases, q_offsets, k_bases, k_offsets in plan:
+        nq, nk = q_offsets.numel(), k_offsets.numel()
+        for c0 in range(0, q_bases.numel(), g_max):
+            q_index = (q_bases[c0 : c0 + g_max, None] + q_offsets).flatten()
+            k_index = (k_bases[c0 : c0 + g_max, None] + k_offsets).flatten()
+            g = q_index.numel() // nq
+            q_s = q_rows.index_select(1, q_index).view(batch * g, nq, nh, hd).transpose(1, 2)
+            k_s = k_rows.index_select(1, k_index).view(batch * g, nk, nh, hd).transpose(1, 2)
+            v_s = v_rows.index_select(1, k_index).view(batch * g, nk, nh, hd).transpose(1, 2)
+            o = functional.scaled_dot_product_attention(q_s, k_s, v_s, attn_mask=mask, scale=1.0)
+            out.index_copy_(1, q_index, o.transpose(1, 2).reshape(batch, g * nq, nh, hd))
+
+    return out.view(q.shape)

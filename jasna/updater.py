@@ -5,8 +5,9 @@ sha256, and swaps the files in after it exits.
 
 The install folder must stay exactly the release tree (leftover files from an older version break it), so everything
 is downloaded and staged in ``updates_dir()``. A helper script started just before Jasna exits (``start_update_helper``)
-waits for it, moves the files, rolls back on failure and writes ``result`` and ``update.log`` in the staging folder;
-``clean_finished_updates`` removes finished staging at the next start."""
+waits for it, moves the files, rolls back on failure and writes ``result`` and ``update.log`` in the staging folder.
+Jasna records the attempt in settings.json before it starts the helper; ``check_last_update`` at the next start reports
+an attempt that installed nothing (once) and removes finished staging."""
 
 import base64
 import hashlib
@@ -25,6 +26,7 @@ import urllib.error
 import urllib.request
 import zipfile
 from collections.abc import Callable
+from enum import Enum
 from pathlib import Path
 
 import certifi
@@ -33,13 +35,15 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from jasna import __version__
 from jasna._frozen import is_frozen
+from jasna.os_utils import install_dir
 from jasna.update_check import RELEASE_VERSION, is_newer
+from jasna.user_settings import read_settings, update_settings
 
 logger = logging.getLogger(__name__)
 
 UPDATE_PUBLIC_KEY = base64.b64decode("9vWAMgGDJF3S/UI5evG6OPQR5s6FvBb+CceQiRHM+XA=")
 MANIFEST_FORMAT = 1
-PLATFORMS = ("linux-nvidia", "linux-amd", "windows-nvidia", "windows-amd")
+PLATFORMS = ("linux-nvidia", "linux-arm64-nvidia", "linux-amd", "windows-nvidia", "windows-amd")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -113,22 +117,22 @@ class UpdateError(RuntimeError):
 MAX_MANIFEST_BYTES = 16 << 20
 _RESULT = "result"
 _LOG = "update.log"
+_ATTEMPT_SETTING = "update_attempt"
 
 
 def install_platform() -> str | None:
-    """This release build's platform; None when Jasna runs from source or on a CPU no update is built for (x64
-    only)."""
-    if not is_frozen() or platform.machine().lower() not in ("amd64", "x86_64"):
+    """Select an update only for a matching frozen OS, CPU and GPU build."""
+    if not is_frozen():
         return None
-    import torch
+    from jasna.accelerator import AcceleratorVendor, vendor_for_device
 
-    return f"{'windows' if sys.platform == 'win32' else 'linux'}-{'amd' if torch.version.hip else 'nvidia'}"
-
-
-def install_root() -> Path:
-    from jasna.os_utils import get_application_executable
-
-    return Path(get_application_executable()).parent
+    vendor = "amd" if vendor_for_device() is AcceleratorVendor.AMD else "nvidia"
+    machine = platform.machine().lower()
+    if sys.platform == "linux" and machine == "aarch64" and vendor == "nvidia":
+        return "linux-arm64-nvidia"
+    if machine not in ("amd64", "x86_64"):
+        return None
+    return f"{'windows' if sys.platform == 'win32' else 'linux'}-{vendor}"
 
 
 def updates_dir() -> Path:
@@ -153,7 +157,7 @@ def update_applies(payload: dict, platform: str, version: str, current: str) -> 
 def fetch_manifest(version: str, platform: str, sources: tuple[str, ...]) -> dict | None:
     """The verified payload of ``platform``'s update to ``version`` from the first source with a valid one; None when
     no source publishes it. Raises ``UpdateError`` when a source fails or serves a bad manifest and none works."""
-    from jasna.ltx.downloads import NETWORK_ERRORS
+    from jasna.downloads import NETWORK_ERRORS
 
     name = update_asset_names(platform, version)[0]
     context = ssl.create_default_context(cafile=certifi.where())
@@ -181,7 +185,7 @@ def fetch_manifest(version: str, platform: str, sources: tuple[str, ...]) -> dic
 def find_update(version: str) -> dict | None:
     """The verified update from this install to release ``version``; None when there is none for it (source run,
     another platform or version, nothing published): then the user downloads the full release."""
-    from jasna.ltx.downloads import mirror_preferred
+    from jasna.downloads import mirror_preferred
 
     platform = install_platform()
     if platform is None:
@@ -240,10 +244,9 @@ def stage_update(payload: dict, progress_callback: Callable[[int, int], None] | 
     """Download and verify ``payload``'s files into a staging folder, which it returns for ``start_update_helper``.
     Raises ``UpdateError`` (or the downloader's ``RuntimeError``) with a message for the user. A bad archive is
     deleted with what it unpacked; the folder stays for the backup an interrupted install may have left in it."""
-    from jasna.ltx.downloads import download_files, mirror_preferred
-    from jasna.ltx.model_files import DownloadableFile
+    from jasna.downloads import DownloadableFile, download_files, mirror_preferred
 
-    check_writable(install_root(), [*payload["files"], *payload["delete"]])
+    check_writable(install_dir(), [*payload["files"], *payload["delete"]])
     folder = updates_dir() / payload["to"]
     entry = payload["zip"]
     archive = folder / entry["name"]
@@ -410,15 +413,25 @@ def helper_command(folder: Path, root: Path, pid: int, relaunch: str | None) -> 
 
 def start_update_helper(folder: Path, relaunch: bool) -> None:
     """Start the helper that swaps the staged files in after this process exits; exit soon after calling this.
-    ``relaunch`` starts Jasna again afterwards (the GUI)."""
-    from jasna.os_utils import get_application_executable, host_program_environment, subprocess_no_window_kwargs
+    ``relaunch`` starts Jasna again afterwards (the GUI). The attempt is recorded first, so the next start can tell
+    the user when it installed nothing, also when the helper never ran."""
+    from jasna.os_utils import get_application_executable
 
     executable = get_application_executable()
-    command = helper_command(folder, install_root(), os.getpid(), executable if relaunch else None)
+    command = helper_command(folder, install_dir(), os.getpid(), executable if relaunch else None)
+    update_settings(**{_ATTEMPT_SETTING: {"from": __version__, "to": folder.name}})
+    start_outliving_jasna(command)
+
+
+def start_outliving_jasna(command: list[str]) -> subprocess.Popen:
+    """Start ``command`` so that it keeps running after this process exits."""
+    from jasna.os_utils import host_program_environment, subprocess_no_window_kwargs
+
+    # A hidden console, never DETACHED_PROCESS: PowerShell started without a console exits at once, script not run.
     kwargs = subprocess_no_window_kwargs()
 
-    def start(**creation) -> None:
-        subprocess.Popen(
+    def start(**creation) -> subprocess.Popen:
+        return subprocess.Popen(
             command,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -429,18 +442,70 @@ def start_update_helper(folder: Path, relaunch: bool) -> None:
         )
 
     if sys.platform != "win32":
-        start()
-        return
-    detached = kwargs["creationflags"] | subprocess.DETACHED_PROCESS
+        return start()
     try:
         # Out of Jasna's job object, so a launcher that ends its job's processes with Jasna leaves the helper.
-        start(creationflags=detached | subprocess.CREATE_BREAKAWAY_FROM_JOB)
+        return start(creationflags=kwargs["creationflags"] | subprocess.CREATE_BREAKAWAY_FROM_JOB)
     except PermissionError:
         logger.debug("Jasna's job object forbids breaking away; the update helper stays in it")
-        start(creationflags=detached)
+        return start()
 
 
 UNFINISHED_UPDATE_SECONDS = 10 * 60
+
+
+class LastUpdate(Enum):
+    SETTLED = "settled"
+    RUNNING = "running"
+    FAILED = "failed"
+
+
+def last_update_outcome(attempt: dict, current: str, result: str | None, helper_may_run: bool) -> LastUpdate:
+    """How the recorded update ``attempt`` (``from``/``to`` versions) ended, seen by version ``current``: FAILED while
+    ``current`` is still the version it updated from and its helper wrote no ``ok``, also when the helper never ran;
+    RUNNING while the helper may still be at work; else SETTLED."""
+    if attempt["from"] != current or result == "ok":
+        return LastUpdate.SETTLED
+    if result is None and helper_may_run:
+        return LastUpdate.RUNNING
+    return LastUpdate.FAILED
+
+
+def check_last_update() -> str | None:
+    """At start: the version the last in-app update did not install, reported once per attempt; then removes the
+    staging of finished updates (``clean_finished_updates``)."""
+    failed = _take_failed_update()
+    clean_finished_updates()
+    return failed
+
+
+def _take_failed_update() -> str | None:
+    """Judge the recorded attempt while its staging is still there; forget it unless its helper may still run."""
+    attempt = read_settings().get(_ATTEMPT_SETTING)
+    if attempt is None:
+        return None
+    recorded = isinstance(attempt, dict) and all(
+        isinstance(attempt.get(key), str) and RELEASE_VERSION.fullmatch(attempt[key]) for key in ("from", "to")
+    )
+    outcome = LastUpdate.SETTLED
+    if recorded:
+        folder = updates_dir() / attempt["to"]
+        outcome = last_update_outcome(attempt, __version__, _read_result(folder), _helper_may_still_run(folder))
+    if outcome is LastUpdate.RUNNING:
+        return None
+    update_settings(**{_ATTEMPT_SETTING: None})
+    return attempt["to"] if outcome is LastUpdate.FAILED else None
+
+
+def _read_result(folder: Path) -> str | None:
+    result_file = folder / _RESULT
+    return result_file.read_text(encoding="ascii", errors="replace").strip() if result_file.is_file() else None
+
+
+def _helper_may_still_run(folder: Path) -> bool:
+    """Its log changed in the last ``UNFINISHED_UPDATE_SECONDS``."""
+    log = folder / _LOG
+    return log.is_file() and time.time() - log.stat().st_mtime <= UNFINISHED_UPDATE_SECONDS
 
 
 def clean_finished_updates() -> None:
@@ -450,15 +515,14 @@ def clean_finished_updates() -> None:
     for folder in updates_dir().glob("*"):
         if not folder.is_dir():
             continue
-        result_file = folder / _RESULT
-        result = result_file.read_text(encoding="ascii", errors="replace").strip() if result_file.is_file() else None
+        result = _read_result(folder)
         if result not in (None, "ok"):
             _keep_failed_update_log(folder)
         if result is None and RELEASE_VERSION.fullmatch(folder.name) and not is_newer(__version__, folder.name):
             # Its helper may still run, or a power loss stopped it and its backup is all that is left (this run
             # may already be the new version).
             log = folder / _LOG
-            if log.is_file() and time.time() - log.stat().st_mtime > UNFINISHED_UPDATE_SECONDS:
+            if log.is_file() and not _helper_may_still_run(folder):
                 logger.warning(
                     "The update to Jasna %s did not finish. If Jasna does not work, download the full release. "
                     "Details: %s", folder.name, log,

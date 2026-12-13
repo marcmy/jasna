@@ -1,6 +1,7 @@
 """CLI argument help strings for jasna.cli_parser.build_parser, keyed by argparse dest."""
 
-from jasna.session_config import DEFAULT_CODEC, UPSCALE_MAX_HEIGHT, UPSCALE_MIN_HEIGHT
+from jasna.memory_costs import LTX_LARGE_CANVAS_MIN_FREE
+from jasna.session_config import DEFAULT_CODEC, UPSCALE_MAX_HEIGHT, UPSCALE_MIN_HEIGHT, ltx_speed_ratio
 
 CLI_HELP: dict[str, str] = {
     "license_code": (
@@ -11,19 +12,22 @@ CLI_HELP: dict[str, str] = {
         "Instead of this option you can set the JASNA_LICENSE_CODE environment variable; Jasna uses it only on a "
         "computer that is not activated yet."
     ),
-    "online": "With --license-code or JASNA_LICENSE_CODE: check the license online instead of working offline. Use it on rented or shared PCs, where an offline activation would keep one of your 3 devices.",
+    "online": "With --license-code or JASNA_LICENSE_CODE: check the license online instead of working offline. Use it on rented or shared PCs, where an offline activation would keep one device of your License code.",
     "update": (
         "Check for a new Jasna version now and download it. The update finishes when Jasna closes. "
         "When this version can't be updated, it shows the download page instead."
     ),
     "activation_status": "Show whether Jasna is activated and how many of your devices are in use, then exit.",
     "restoration_model_name": (
-        "Restoration model for video: basicvsrpp (fast), ltx-basic (Basic Quality LTX: about 1.7x faster than ltx, "
-        "slightly softer), ltx (Standard Quality LTX: more detail, much slower; "
-        "NVIDIA RTX or AMD Radeon RX 7000/9000; recommended), ltx-4step (Good Quality: a bit more detail, about 1.5x slower than ltx), "
-        "ltx-8step (High Quality: more detail, about 2.5x slower than ltx), ltx-undistilled (Top Quality: "
-        "slightly better, about 5x slower than ltx) or none (restores no mosaics, only improves the whole video: "
-        "use it with --frame-generation, --upscale, --lut or --sharpen). LTX doesn't "
+        "Restoration model for video: basicvsrpp (fast), ltx (Standard Quality LTX: more detail, much slower; "
+        "NVIDIA RTX or AMD Radeon RX 7000/9000; recommended), ltx-4step (Good Quality: a bit more detail, about "
+        f"{ltx_speed_ratio('distilled4')}x slower than ltx) or none (restores no mosaics, only improves the whole "
+        "video: use it with --frame-generation, --upscale, --lut or --sharpen). "
+        f"Older v1 LTX models: ltx-basic (Basic Quality v1: about {ltx_speed_ratio('distilled1')}x faster than ltx, "
+        "softer), ltx-v1 (Standard Quality v1), ltx-4step-v1 (Good Quality v1), "
+        f"ltx-8step (High Quality v1: about {ltx_speed_ratio('distilled')}x slower than ltx) and "
+        f"ltx-undistilled (Top Quality v1: about {ltx_speed_ratio('undistilled')}x slower than ltx); "
+        "ltx and ltx-4step look better on most videos. LTX doesn't "
         "support streaming; of the secondary restorations it supports only rtx-super-res, and denoise works only "
         "on the small mosaics of --ltx-auto-split. A missing "
         "LTX model is offered for download. (default: %(default)s)"
@@ -69,12 +73,8 @@ CLI_HELP: dict[str, str] = {
     ),
     "ltx_seed": "ltx: noise seed. Different seeds give slightly different results. (default: %(default)s)",
     "ltx_fast": (
-        "ltx: about 1.4x faster, slightly less detail. RTX 50-series (Blackwell) only; needs the "
+        "ltx: speeds up the LTX step with slightly less detail. RTX 50-series (Blackwell) only; needs the "
         "fast model file. (default: %(default)s)"
-    ),
-    "ltx_previous_models": (
-        "ltx, ltx-4step: use the 2-step and 4-step models from Jasna 0.12 instead of the current ones, "
-        "if you prefer their look. (default: %(default)s)"
     ),
     "ltx_trial": (
         "ltx: test the speed without the model files. Output is not restored. "
@@ -82,13 +82,14 @@ CLI_HELP: dict[str, str] = {
     ),
     "ltx_auto_split": (
         "ltx: restore mosaics smaller than PERCENT of the video height with the faster BasicVSR++ and "
-        "only bigger ones with LTX (10 is a good start). Each mosaic is judged by its biggest size while it "
-        "is on screen. 0 restores every mosaic with LTX. --denoise applies to the small ones; secondary "
+        "only bigger ones with LTX. Each mosaic is judged by its biggest size while it "
+        "is on screen; a video taller than 1080p counts as 1080p. 0 restores every mosaic with LTX. --denoise applies to the small ones; secondary "
         "restoration does not. (default: %(default)s)"
     ),
     "ltx_large_canvas": (
         "ltx: restore large mosaics at 768 px instead of 512 px. More detail; most videos have some, "
-        "so a whole run can take up to about 3x longer; needs 9 GB of free VRAM, so 12 GB cards can use it (ignored otherwise). "
+        f"so a whole run can take up to about 3x longer; needs {LTX_LARGE_CANVAS_MIN_FREE.bytes >> 30} GB of free VRAM, "
+        "so 12 GB cards can use it (ignored otherwise). "
         "(default: %(default)s)"
     ),
     "ltx_overlap": (
@@ -106,7 +107,7 @@ CLI_HELP: dict[str, str] = {
     "fp16": "Use half precision. Uses less VRAM and is often faster, with no visible quality loss.",
     "compile_basicvsrpp": "Prepare BasicVSR++ for your GPU: about 3x faster, almost no extra VRAM. The first run takes 15-60 minutes. NVIDIA only. (default: %(default)s)",
     "max_clip_size": "Frames restored together. Bigger is steadier and faster but uses more VRAM; use the biggest that fits. (default: %(default)s)",
-    "temporal_overlap": "Frames shared between neighboring clips, to hide flicker where they meet. 8-20 is a good range; must be less than half of --max-clip-size. (default: %(default)s)",
+    "temporal_overlap": "Frames shared between neighboring clips, to hide flicker where they meet. 8-20 is a good range; must be less than half of --max-clip-size. BasicVSR++ only. (default: %(default)s)",
     "denoise": "Spatial denoising strength applied to restored crops. Reduces noise artifacts. (default: %(default)s)",
     "secondary_restoration": "Optional second pass that makes restored areas sharper. UNet 4x works on NVIDIA and AMD and needs activation; TVAI and RTX Super Res require NVIDIA. With LTX only RTX Super Res works; it sharpens large mosaics. (default: %(default)s)",
     "vr_mode": (
@@ -140,6 +141,12 @@ CLI_HELP: dict[str, str] = {
         "With cpu, --segments re-encodes the whole video. (default: %(default)s)"
     ),
     "encoder_settings": 'Advanced encoder settings, as a JSON object or comma-separated key=value pairs (e.g. {"rc-lookahead":32} or rc-lookahead=32,bf=4)',
+    "split_encode": (
+        "Split each frame over the 2 or 3 video encoders of graphics cards that have more than one "
+        "(for example RTX 4090 and 5090). Encodes 8K and other very large videos much faster, at slightly "
+        "lower quality for the same file size. Only for NVIDIA with HEVC or AV1; other encoders ignore it. "
+        "split_encode_mode in --encoder-settings overrides it."
+    ),
     "post_export_action": (
         "What to do after all videos finish: none; shutdown powers off the PC right away "
         "(no countdown); command runs --post-export-command. (default: %(default)s)"
@@ -231,7 +238,10 @@ CLI_HELP: dict[str, str] = {
     ),
     "segments": (
         'Restore only selected ranges and smart-render the rest, for example 10-25,01:10-01:30. Output codec '
-        'must match the H.264, HEVC, or AV1 input.'
+        'must match the H.264, HEVC, or AV1 input. "auto" finds the scenes with mosaics in each video (a '
+        'folder too) and restores only those. The extra scan can make this slower than restoring the whole video. '
+        'If the scan finds nothing, the video is skipped. Some settings require restoring the whole video. With ranges, 60 fps videos '
+        'stay at 60 fps, which takes longer.'
     ),
     "post_export_command": 'Shell command to run when --post-export-action=command.',
     "benchmark_filter": "Only run benchmarks whose name contains this string (e.g. 'basicvsrpp')",

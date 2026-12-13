@@ -9,6 +9,7 @@ from jasna.engine_paths import default_restoration_model_path
 from jasna.media.probe import field_rate_metadata
 from jasna.gui.models import AppSettings
 from jasna.gui.video_session import build_image_session
+from jasna.ltx.model_files import bundle_names
 from jasna.cli_parser import build_parser
 from jasna.main import _session_config_from_args
 from jasna.mosaic.detection_registry import recommended_score_threshold
@@ -51,6 +52,25 @@ def test_cli_ltx_overlap_defaults_to_17_frames_and_sets_the_window_step() -> Non
     assert _cli_config(["--restoration-model-name", "ltx"]).ltx_window_hop == 104
     more = _cli_config(["--restoration-model-name", "ltx", "--ltx-overlap", "33"])
     assert more.ltx_window_hop == 88
+
+
+@pytest.mark.parametrize(
+    ("name", "transformer"),
+    [
+        ("ltx-basic", "ltx-restore-alpha1-distill1-int8.safetensors"),
+        ("ltx", "ltx-restore-alpha2-distill2-int8.safetensors"),
+        ("ltx-v1", "ltx-restore-alpha1-distill2-int8.safetensors"),
+        ("ltx-4step", "ltx-restore-alpha2-distill4-int8.safetensors"),
+        ("ltx-4step-v1", "ltx-restore-alpha1-distill4-int8.safetensors"),
+        ("ltx-8step", "ltx-restore-alpha1-distill8-int8.safetensors"),
+        ("ltx-undistilled", "ltx-restore-alpha1-int8.safetensors"),
+    ],
+)
+def test_each_cli_ltx_model_name_runs_its_model_file(name, transformer) -> None:
+    config = _cli_config(["--restoration-model-name", name])
+
+    assert config.restoration_model_name == "ltx"
+    assert bundle_names(config.ltx_model, fast=False, previous=config.ltx_previous_models)[0] == transformer
 
 
 def test_gui_defaults_match_cli_defaults() -> None:
@@ -103,8 +123,13 @@ def test_gui_ltx_keeps_only_the_secondary_restoration_it_supports(secondary, rou
     assert gui_session_config(settings).secondary_restoration == expected
 
 
+@pytest.mark.parametrize(("model", "expected"), [("basicvsrpp", True), ("ltx", True), ("none", False)])
+def test_gui_restores_only_scenes_with_mosaics_only_with_a_restoration_model(model, expected) -> None:
+    assert gui_session_config(AppSettings(restoration_model=model, auto_segments=True)).auto_segments is expected
+
+
 def test_gui_image_session_requires_installed_sd15_bundle(monkeypatch) -> None:
-    from jasna.gui.locales import t
+    from jasna.locales import t
     from jasna.restorer import sd15_download
 
     monkeypatch.setattr(sd15_download, "bundle_present", lambda _path: False)
@@ -114,21 +139,36 @@ def test_gui_image_session_requires_installed_sd15_bundle(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("routing", "secondary", "denoise", "expected"),
+    ("overrides", "has_ranges", "streaming", "expected"),
     [
-        (False, "rtx-super-res", "none", ()),
-        (False, "tvai", "low", ("secondary_restoration", "denoise_strength")),
-        (False, "none", "high", ("denoise_strength",)),
-        (True, "unet-4x", "high", ("secondary_restoration",)),
-        (True, "rtx-super-res", "high", ()),
+        ({}, True, False, []),
+        ({"restoration_model_name": "ltx", "secondary_restoration": "rtx-super-res"}, False, False, []),
+        ({"restoration_model_name": "ltx", "secondary_restoration": "tvai", "denoise_strength": "low"}, False, False,
+         ["ltx_secondary", "ltx_denoise"]),
+        ({"restoration_model_name": "ltx", "ltx_auto_split_percent": 10.0, "secondary_restoration": "unet-4x",
+          "denoise_strength": "high"}, False, False, ["ltx_secondary"]),
+        ({"restoration_model_name": "ltx", "secondary_restoration": "tvai", "tvai_denoise": True}, False, False,
+         ["ltx_secondary", "tvai_denoise_without_tvai"]),
+        ({"secondary_restoration": "tvai", "tvai_denoise": True}, False, False, []),
+        ({"tvai_denoise": True}, False, False, ["tvai_denoise_without_tvai"]),
+        ({"restoration_model_name": "none", "restoration_model_path": None, "secondary_restoration": "unet-4x",
+          "denoise_strength": "low"}, True, False,
+         ["ranges_need_restoration_model", "secondary_without_restoration_model", "denoise_without_restoration_model"]),
+        ({"upscale_model": "span", "frame_generation": "2x", "fmp4": True}, True, False,
+         ["ranges_with_upscale", "ranges_with_frame_generation", "ranges_with_fmp4"]),
+        ({"upscale_model": "span", "frame_generation": "2x", "fmp4": True, "retarget_high_fps": "on"}, False, True,
+         ["streaming_with_retarget", "streaming_with_fmp4", "streaming_with_frame_generation", "streaming_with_upscale"]),
+        ({"restoration_model_name": "ltx"}, True, True, ["ranges_with_streaming", "streaming_with_ltx"]),
+        ({"restoration_model_name": "none", "restoration_model_path": None}, False, True,
+         ["streaming_without_restoration_model"]),
     ],
 )
-def test_ltx_takes_denoise_only_for_routed_mosaics_and_no_basicvsrpp_secondary(routing, secondary, denoise, expected) -> None:
-    from jasna.session_config import ltx_unsupported_options
+def test_option_problems_name_each_option_a_job_cannot_use(overrides, has_ranges, streaming, expected) -> None:
+    from factories import session_config
 
-    assert ltx_unsupported_options(
-        routing=routing, secondary_restoration=secondary, denoise_strength=denoise
-    ) == expected
+    problems = session_config(**overrides).option_problems(has_ranges=has_ranges, streaming=streaming)
+
+    assert [problem.key for problem in problems] == expected
 
 
 @pytest.mark.parametrize(
@@ -157,3 +197,11 @@ def test_double_rate_deinterlacing_is_never_reduced_to_30_fps(mode) -> None:
     fields = field_rate_metadata(video_metadata(fps=30, interlaced_field_order="tff"))
 
     assert not config.frame_rate(fields, keeps_source_rate=False).active
+
+
+@pytest.mark.parametrize("percent", [0.0, -5.0, 101.0])
+def test_ltx_auto_split_is_a_percentage_above_zero(percent) -> None:
+    from factories import session_config
+
+    with pytest.raises(ValueError, match="LTX auto split"):
+        session_config(ltx_auto_split_percent=percent)

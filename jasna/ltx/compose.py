@@ -62,10 +62,14 @@ def _area_weights(out_size: int, in_size: int, device: torch.device) -> torch.Te
     floats each)."""
     scale = in_size / out_size
     starts = np.arange(out_size, dtype=np.float64) * scale
-    edges = np.arange(in_size + 1, dtype=np.float64)
-    lo = np.maximum(starts[:, None], edges[None, :-1])
-    hi = np.minimum(starts[:, None] + scale, edges[None, 1:])
-    weights = (np.maximum(hi - lo, 0.0) * (1.0 / scale)).astype(np.float32)
+    # Each output pixel overlaps at most ceil(scale) + 1 inputs. Keep only the final matrix dense.
+    columns = starts.astype(np.intp)[:, None] + np.arange(int(np.ceil(scale)) + 1)
+    rows, offsets = np.nonzero(columns < in_size)
+    cols = columns[rows, offsets]
+    lo = np.maximum(starts[rows], cols)
+    hi = np.minimum(starts[rows] + scale, cols + 1)
+    weights = np.zeros((out_size, in_size), dtype=np.float32)
+    weights[rows, cols] = np.maximum(hi - lo, 0.0) * (1.0 / scale)
     # Non-blocking: the driver stages a small pageable source before returning, without waiting for queued kernels.
     return torch.from_numpy(weights).to(device, non_blocking=True)
 
@@ -126,9 +130,11 @@ def _grown(box: tuple[int, int, int, int], reach: int, shape: tuple[int, int]) -
 @functools.cache
 def _gaussian_band(radius: int, size: int, device: torch.device) -> torch.Tensor:
     """``[size + 2*radius, size]`` matrix with the Gaussian at rows ``j..j + 2*radius`` of column ``j``."""
-    offsets = torch.arange(size + 2 * radius, device=device)[:, None] - torch.arange(size, device=device)[None, :]
-    taps = _gaussian(radius, device)[offsets.clamp(0, 2 * radius)]
-    return torch.where((offsets >= 0) & (offsets <= 2 * radius), taps, 0.0)
+    taps = _gaussian(radius, device)
+    band = taps.new_zeros((size + 2 * radius, size))
+    # Each column starts at (j, j). Write only its nonzero rows, without a 4K square index tensor.
+    band.as_strided((size, taps.numel()), (size + 1, size)).copy_(taps)
+    return band
 
 
 def _blur_band(radius: int, length: int, device: torch.device) -> torch.Tensor:
@@ -205,6 +211,9 @@ def polygon_patch(
     filled on the host over it, uint8 0 or 255."""
     x1, y1, x2, y2 = polygon_box(polygons, shape, offset)
     patch = np.zeros((y2 - y1, x2 - x1), dtype=np.uint8)
+    if patch.size == 0:
+        # Polygons wholly outside the region: OpenCV refuses to draw on an image without rows.
+        return (x1, y1, x2, y2), patch
     for contour in _contours(polygons, (offset[0] + x1, offset[1] + y1)):
         # One fillPoly call per polygon: a single call uses the even-odd rule and punches holes where polygons overlap.
         cv2.fillPoly(patch, [contour], 255)

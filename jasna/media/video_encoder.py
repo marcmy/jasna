@@ -7,6 +7,8 @@ import logging
 import queue
 import threading
 from collections import deque
+from collections.abc import Callable
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from fractions import Fraction
 from pathlib import Path
@@ -17,12 +19,13 @@ import av
 import numpy as np
 import torch
 from av.codec.hwaccel import HWAccel
-from av.video.reformatter import Colorspace as AvColorspace, ColorRange as AvColorRange
+from av.video.reformatter import ColorRange as AvColorRange
 
 from jasna.accelerator import (
     AcceleratorVendor,
     current_stream,
     device_name,
+    limit_amf_to_gpu,
     new_event,
     new_stream,
     set_device,
@@ -32,6 +35,7 @@ from jasna.accelerator import (
 from jasna.media.cas import GpuCasSharpener
 from jasna.media.container_utils import (
     MOV_SUFFIXES,
+    OUTPUT_MUXERS,
     output_creation_time,
     reencoded_stream_tags,
 )
@@ -43,7 +47,7 @@ from jasna.media.encoder_settings import (
     resolve_custom_encoder_settings,
 )
 from jasna.media.lut import CubeLut, GpuLutApplier
-from jasna.media.probe import UnsupportedVideoError, VideoMetadata
+from jasna.media.probe import PACING_MAX_FRAMES_OFF, UnsupportedVideoError, VideoMetadata, color_space_of
 from jasna.media.rgb_to_yuv import RgbToYuvConverter
 from jasna.media.source_streams import SourceStreamCopier
 from jasna.media.y4m import FRAME_MARKER, Y4mOutput, y4m_header
@@ -52,12 +56,7 @@ from jasna.settings_tag import settings_comment
 
 logger = logging.getLogger(__name__)
 
-# ITU-T H.273 matrix, primaries, and transfer-characteristic code points.
-_COLOR_TAGS = {
-    AvColorspace.ITU709: (1, 1, 1),
-    AvColorspace.ITU601: (6, 6, 6),
-    AvColorspace.BT2020: (9, 9, 14),  # bt2020nc, bt2020 primaries, bt2020-10 transfer
-}
+# ITU-T H.273 primaries and transfer-characteristic code points of tagged sources.
 _COLOR_PRIMARIES = {
     "bt709": 1,
     "bt470bg": 5,
@@ -71,14 +70,7 @@ _COLOR_TRANSFERS = {
     "smpte2084": 16,
     "arib-std-b67": 18,
 }
-_COLOR_VARIANTS = {
-    (AvColorspace.ITU709, AvColorRange.MPEG): "bt709_limited",
-    (AvColorspace.ITU709, AvColorRange.JPEG): "bt709_full",
-    (AvColorspace.ITU601, AvColorRange.MPEG): "bt601_limited",
-    (AvColorspace.ITU601, AvColorRange.JPEG): "bt601_full",
-    (AvColorspace.BT2020, AvColorRange.MPEG): "bt2020_limited",
-    (AvColorspace.BT2020, AvColorRange.JPEG): "bt2020_full",
-}
+_RANGE_NAMES = {AvColorRange.MPEG: "limited", AvColorRange.JPEG: "full"}
 
 _NVENC_PITCH_ALIGNMENT = 16
 ENCODE_BUFFER_SIZE = 8
@@ -115,6 +107,7 @@ def planar_frame(packed: torch.Tensor, height: int, frame_format: str) -> np.nda
 def _hwaccel_kwargs(encoder_vendor: AcceleratorVendor, device: torch.device) -> dict[str, HWAccel]:
     if encoder_vendor is not AcceleratorVendor.AMD:
         return {}
+    limit_amf_to_gpu(device)
     return {
         "hwaccel": HWAccel(
             "amf",
@@ -131,7 +124,9 @@ _PROBE_HEIGHT = 360
 _PROBE_FRAMES = 2
 
 
-def _probe_frame(encoder_vendor: AcceleratorVendor, device: torch.device, frame_format: str, keep: list):
+def _probe_frame(
+    encoder_vendor: AcceleratorVendor, device: torch.device, frame_format: str, keep: list, *, width: int, height: int
+):
     ten_bit = frame_format == "p010le"
     if encoder_vendor is AcceleratorVendor.NVIDIA:
         from av.video.frame import CudaContext
@@ -139,24 +134,22 @@ def _probe_frame(encoder_vendor: AcceleratorVendor, device: torch.device, frame_
         # DLPack refuses the legacy default stream, so the frame is made on its own.
         cuda_stream = new_stream(device)
         with stream_context(cuda_stream):
-            packed = nvenc_yuv_frame(_PROBE_HEIGHT, _PROBE_WIDTH, torch.int16 if ten_bit else torch.uint8, device)
+            packed = nvenc_yuv_frame(height, width, torch.int16 if ten_bit else torch.uint8, device)
             packed.zero_()
         if ten_bit:
             packed = packed.view(torch.uint16)
         keep.append((cuda_stream, packed))  # NVENC still reads the frame after encode() returns
         stream = cuda_stream.cuda_stream
         return av.VideoFrame.from_dlpack(
-            [packed[:_PROBE_HEIGHT], packed[_PROBE_HEIGHT:]],
+            [packed[:height], packed[height:]],
             format=frame_format,
             stream=stream,
             cuda_context=CudaContext(
                 device_id=device.index or 0, primary_ctx=False, current_ctx=True, cuda_stream=stream
             ),
         )
-    host = torch.zeros(
-        (_PROBE_HEIGHT + _PROBE_HEIGHT // 2, _PROBE_WIDTH), dtype=torch.uint16 if ten_bit else torch.uint8
-    )
-    return av.VideoFrame.from_dlpack([host[:_PROBE_HEIGHT], host[_PROBE_HEIGHT:]], format=frame_format)
+    host = torch.zeros((height + height // 2, width), dtype=torch.uint16 if ten_bit else torch.uint8)
+    return av.VideoFrame.from_dlpack([host[:height], host[height:]], format=frame_format)
 
 
 _working_gpu_encoders: set[tuple[str, str]] = set()
@@ -175,23 +168,12 @@ def gpu_encoder_failure(device: str, codec: str) -> str | None:
     failure = _gpu_encode_failure(device, codec)
     if failure is None:
         _working_gpu_encoders.add((device, codec))
-    else:
-        _warn_cpu_fallback(codec, failure)
     return failure
-
-
-def _warn_cpu_fallback(codec: str, failure: str) -> None:
-    logger.warning(
-        "The GPU video encoder cannot make %s video on this PC (%s); Jasna encodes on the CPU "
-        "instead, which is slower",
-        codec.upper(),
-        failure,
-    )
 
 
 @functools.cache
 def _missing_gpu_encoder(device: str, codec: str) -> str | None:
-    """Why ``device`` has no GPU encoder for ``codec`` at all, logged once; None when it has one."""
+    """Why ``device`` has no GPU encoder for ``codec`` at all; None when it has one."""
     vendor = vendor_for_device(torch.device(device))
     if vendor not in {AcceleratorVendor.NVIDIA, AcceleratorVendor.AMD}:
         failure = f"{vendor.value} has no GPU video encoder"
@@ -202,7 +184,6 @@ def _missing_gpu_encoder(device: str, codec: str) -> str | None:
             return None
         except ValueError:  # av.codec.codec.UnknownCodecError
             failure = f"{encoder_name} is missing from the bundled FFmpeg libraries"
-    _warn_cpu_fallback(codec, failure)
     return failure
 
 
@@ -210,7 +191,44 @@ def _gpu_encode_failure(device: str, codec: str) -> str | None:
     resolved = torch.device(device)
     vendor = vendor_for_device(resolved)
     spec = SPECS_BY_ENCODER_VENDOR[vendor][codec]
-    set_device(resolved)
+
+    def probe_shape(stream: av.VideoStream) -> None:
+        stream.width = _PROBE_WIDTH
+        stream.height = _PROBE_HEIGHT
+        stream.time_base = Fraction(1, 30)
+        stream.codec_context.pix_fmt = encoder_pix_fmt(vendor, spec)
+
+    return _short_encode_failure(resolved, vendor, spec, spec.default_options, probe_shape)
+
+
+def fragment_encode_failure(
+    device: torch.device,
+    encoder_vendor: AcceleratorVendor,
+    metadata: VideoMetadata,
+    spec: EncoderSpec,
+    options: Mapping[str, str],
+) -> str | None:
+    """Why a short encode fails with ``spec`` and ``options`` set up as for a smart-render fragment
+    of ``metadata``'s video (size, rates, colors, closed GOPs), with FFmpeg's error lines; None when it works."""
+    return _short_encode_failure(
+        device, encoder_vendor, spec, options,
+        lambda stream: _shape_video_stream(
+            stream, metadata, encoder_pix_fmt(encoder_vendor, spec),
+            output_fps=Fraction(metadata.video_fps_exact), time_base=metadata.time_base, closed_gop=True,
+        ),
+    )
+
+
+def _short_encode_failure(
+    device: torch.device,
+    encoder_vendor: AcceleratorVendor,
+    spec: EncoderSpec,
+    options: Mapping[str, str],
+    shape: Callable[[av.VideoStream], None],
+) -> str | None:
+    """Why encoding two black frames with ``spec`` and ``options`` fails on ``device``, with FFmpeg's
+    error lines; None when it works. ``shape(stream)`` sets the stream's size and format."""
+    set_device(device)
     output = av.open(io.BytesIO(), "w", format="nut")
     keep: list = []
     # A failure is an answer here, so FFmpeg's error lines go into the returned reason
@@ -218,14 +236,13 @@ def _gpu_encode_failure(device: str, codec: str) -> str | None:
     try:
         with av.logging.Capture():
             stream = output.add_stream(
-                spec.encoder_name, rate=30, options=dict(spec.default_options), **_hwaccel_kwargs(vendor, resolved)
+                spec.encoder_name, rate=30, options=dict(options), **_hwaccel_kwargs(encoder_vendor, device)
             )
-            stream.width = _PROBE_WIDTH
-            stream.height = _PROBE_HEIGHT
-            stream.time_base = Fraction(1, 30)
-            stream.codec_context.pix_fmt = encoder_pix_fmt(vendor, spec)
+            shape(stream)
             for pts in range(_PROBE_FRAMES):
-                frame = _probe_frame(vendor, resolved, spec.frame_format, keep)
+                frame = _probe_frame(
+                    encoder_vendor, device, spec.frame_format, keep, width=stream.width, height=stream.height
+                )
                 frame.pts = pts
                 frame.time_base = stream.time_base
                 for packet in stream.encode(frame):
@@ -241,8 +258,10 @@ def _gpu_encode_failure(device: str, codec: str) -> str | None:
 
 def resolve_encoder_vendor(choice: VideoEncoderName, device: torch.device | str, codec: str) -> AcceleratorVendor:
     """Whose encoder a job uses: the CPU's when chosen or for a codec only it encodes, else the GPU's,
-    or the CPU's with a warning when the GPU cannot encode ``codec`` here."""
-    if choice == "cpu" or codec in FIXED_QUALITY_CODECS or gpu_encoder_failure(str(torch.device(device)), codec) is not None:
+    or the CPU's when the GPU cannot encode ``codec`` here (``log_cpu_fallback`` tells the user)."""
+    if choice == "cpu" or codec in FIXED_QUALITY_CODECS:
+        return AcceleratorVendor.CPU
+    if gpu_encoder_failure(str(torch.device(device)), codec) is not None:
         return AcceleratorVendor.CPU
     return vendor_for_device(device)
 
@@ -256,17 +275,31 @@ def resolve_job_encoder(
     device: torch.device | str,
 ) -> tuple[AcceleratorVendor, dict[str, object]]:
     """A job's encoder and its validated settings. Custom settings name one encoder's own
-    options, so a job that falls back to the CPU encoder drops them with a warning; ``cq``
-    stays, since the CPU encoders' ranges hold every GPU encoder's."""
+    options, so a job that falls back to the CPU encoder drops them (``log_cpu_fallback`` tells
+    the user); ``cq`` stays, since the CPU encoders' ranges hold every GPU encoder's."""
     encoder_vendor = resolve_encoder_vendor(choice, device, codec)
-    fell_back = choice == "gpu" and codec not in FIXED_QUALITY_CODECS and encoder_vendor is AcceleratorVendor.CPU
-    if fell_back and parse_encoder_settings(custom_settings):
-        logger.warning("The custom encoder settings %r are for the GPU encoder; the CPU encoder does not use them", custom_settings)
+    if choice == "gpu" and codec not in FIXED_QUALITY_CODECS and encoder_vendor is AcceleratorVendor.CPU:
         custom_settings = ""
     return encoder_vendor, resolve_custom_encoder_settings(custom_settings, cq=cq, codec=codec, vendor=encoder_vendor)
 
 
-_OUTPUT_SUFFIXES = (".mp4", ".mkv", ".mov")
+def log_cpu_fallback(custom_settings: str, *, codec: str, choice: VideoEncoderName, device: torch.device | str) -> None:
+    """Where a job starts: warn that it encodes on the CPU although the GPU encoder was chosen,
+    and that its custom encoder settings are not used. Previews and checks resolve the same
+    encoder many times, so the resolvers stay silent."""
+    if choice != "gpu" or codec in FIXED_QUALITY_CODECS:
+        return
+    failure = gpu_encoder_failure(str(torch.device(device)), codec)
+    if failure is None:
+        return
+    logger.warning(
+        "The GPU video encoder cannot make %s video on this PC (%s); Jasna encodes on the CPU "
+        "instead, which is slower",
+        codec.upper(),
+        failure,
+    )
+    if parse_encoder_settings(custom_settings):
+        logger.warning("The custom encoder settings %r are for the GPU encoder; the CPU encoder does not use them", custom_settings)
 
 
 def _file_type_holds(encoder_name: str, suffix: str) -> bool:
@@ -286,7 +319,7 @@ def require_output_file_type(encoder_vendor: AcceleratorVendor, codec: str, outp
     encoder_name = SPECS_BY_ENCODER_VENDOR[encoder_vendor][codec].encoder_name
     if _file_type_holds(encoder_name, output.suffix):
         return
-    fitting = [suffix for suffix in _OUTPUT_SUFFIXES if _file_type_holds(encoder_name, suffix)]
+    fitting = [suffix for suffix in OUTPUT_MUXERS if _file_type_holds(encoder_name, suffix)]
     raise UnsupportedVideoError(
         f"A {output.suffix} file can't hold {CODEC_NAMES[codec]} video. Save it as {' or '.join(fitting)} instead."
     )
@@ -305,13 +338,36 @@ def _mov_container_options(suffix: str, *, fmp4: bool) -> dict[str, str]:
     return {"movflags": flags}
 
 
+# An evenly paced frame moves this share of the way from its slot to its own timestamp.
+_EVEN_PACE_PULL = 50
+
+
+def evened_pts(previous: int, pts: int, frame_ticks: int) -> int | None:
+    """The PTS of the frame stamped ``pts`` after one written at ``previous``, in a video whose
+    frames all last ``frame_ticks``: its slot one frame on, pulled a little toward ``pts`` so
+    the pace stays even and still follows the timestamps' clock. A timestamp within a tick of
+    the slot is kept as it is. None when it is more than ``PACING_MAX_FRAMES_OFF`` frames from
+    the slot: the video is not paced by its frame duration there."""
+    slot = previous + frame_ticks
+    late_by = pts - slot
+    if abs(late_by) <= 1:
+        return pts
+    if abs(late_by) > PACING_MAX_FRAMES_OFF * frame_ticks:
+        return None
+    return slot + round(late_by / _EVEN_PACE_PULL)
+
+
 class EncodeOrder:
     """Pairs frames, in arrival order, with the smallest PTS still waiting once more than
-    ``hold`` frames wait. A repeated PTS moves up by one and handed-out PTS always increase."""
+    ``hold`` frames wait. A repeated PTS moves up by one and handed-out PTS always increase.
+    With ``frame_ticks`` (``VideoMetadata.constant_frame_ticks``, times the frame stride) the
+    frames come out evenly paced (``evened_pts``) until a timestamp leaves that pace; from
+    there on, and with None, they keep their own timestamps."""
 
-    def __init__(self, *, hold: int, pts_origin: int):
+    def __init__(self, *, hold: int, pts_origin: int, frame_ticks: int | None):
         self._hold = hold
         self._pts_origin = pts_origin
+        self._frame_ticks = frame_ticks
         self._frames: deque = deque()
         self._pts_heap: list[int] = []
         self._pts_waiting: set[int] = set()
@@ -334,6 +390,12 @@ class EncodeOrder:
             return None
         pts = heapq.heappop(self._pts_heap)
         self._pts_waiting.remove(pts)
+        if self._frame_ticks is not None and self._last_pts is not None:
+            evened = evened_pts(self._last_pts, pts, self._frame_ticks)
+            if evened is None:
+                self._frame_ticks = None
+            else:
+                pts = evened
         if self._last_pts is not None and pts <= self._last_pts:
             pts = self._last_pts + 1
         self._last_pts = pts
@@ -409,6 +471,32 @@ class _Y4mSink:
         pass
 
 
+def _shape_video_stream(
+    stream: av.VideoStream, metadata: VideoMetadata, pix_fmt: str, *,
+    output_fps: Fraction, time_base: Fraction, closed_gop: bool,
+) -> None:
+    """Gives the encoder ``stream`` the size, aspect ratio and colors of ``metadata``'s video, and its rates
+    and pixel format; closed GOPs when ``closed_gop``."""
+    stream.width = metadata.video_width
+    stream.height = metadata.video_height
+    stream.time_base = time_base
+    ctx = stream.codec_context
+    ctx.time_base = time_base
+    ctx.framerate = output_fps
+    ctx.pix_fmt = pix_fmt
+    if closed_gop:
+        from av.codec.context import Flags
+
+        ctx.flags |= Flags.closed_gop
+    if metadata.sample_aspect_ratio != 1:
+        ctx.sample_aspect_ratio = metadata.sample_aspect_ratio
+    color_space = color_space_of(metadata.color_space)
+    ctx.color_range = int(metadata.color_range)
+    ctx.colorspace = color_space.matrix
+    ctx.color_primaries = _COLOR_PRIMARIES.get(metadata.color_primaries.lower(), color_space.primaries)
+    ctx.color_trc = _COLOR_TRANSFERS.get(metadata.color_transfer.lower(), color_space.transfer)
+
+
 class _ContainerSink:
     """Frames encoded and muxed into a video file, with the source's other streams copied beside
     them. Takes NVENC's device frames (``encode``) and the host frames of AMF and the CPU encoders."""
@@ -453,62 +541,48 @@ class _ContainerSink:
                 f"Encoder {self.encoder_name} (codec {self.codec}) is not available in the "
                 f"bundled FFmpeg libraries: {exc}"
             ) from exc
-        self._src = av.open(self.metadata.video_file, metadata_errors="replace")
-        in_v = self._src.streams.video[0]
+        with ExitStack() as opened:
+            self._src = opened.enter_context(av.open(self.metadata.video_file, metadata_errors="replace"))
+            in_v = self._src.streams.video[0]
 
-        container_options = _mov_container_options(
-            self.output_path.suffix, fmp4=self.fmp4
-        )
-        self.dst = av.open(str(self.output_path), "w", container_options=container_options)
+            container_options = _mov_container_options(
+                self.output_path.suffix, fmp4=self.fmp4
+            )
+            self.dst = opened.enter_context(av.open(str(self.output_path), "w", container_options=container_options))
 
-        stream_kwargs = {
-            "rate": self.output_fps,
-            "options": dict(self.encoder_options),
-        }
-        stream_kwargs.update(_hwaccel_kwargs(self.encoder_vendor, self.device))
-        pix_fmt = encoder_pix_fmt(self.encoder_vendor, self.spec)
-        out_v = self.dst.add_stream(self.encoder_name, **stream_kwargs)
-        if self.codec == "hevc" and self.output_path.suffix.lower() in MOV_SUFFIXES:
-            out_v.codec_tag = "hvc1"
-        out_v.width = self.metadata.video_width
-        out_v.height = self.metadata.video_height
-        out_v.time_base = self.time_base
-        ctx = out_v.codec_context
-        ctx.time_base = self.time_base
-        ctx.framerate = self.output_fps
-        ctx.pix_fmt = pix_fmt
-        if self.smart_fragment:
-            from av.codec.context import Flags
+            stream_kwargs = {
+                "rate": self.output_fps,
+                "options": dict(self.encoder_options),
+            }
+            stream_kwargs.update(_hwaccel_kwargs(self.encoder_vendor, self.device))
+            pix_fmt = encoder_pix_fmt(self.encoder_vendor, self.spec)
+            out_v = self.dst.add_stream(self.encoder_name, **stream_kwargs)
+            if self.codec == "hevc" and self.output_path.suffix.lower() in MOV_SUFFIXES:
+                out_v.codec_tag = "hvc1"
+            _shape_video_stream(
+                out_v, self.metadata, pix_fmt,
+                output_fps=self.output_fps, time_base=self.time_base, closed_gop=self.smart_fragment,
+            )
+            creation_time = output_creation_time(datetime.now(timezone.utc))
+            out_v.metadata.update(reencoded_stream_tags(in_v.metadata, creation_time))
+            out_v.disposition = in_v.disposition
+            self.out_stream = out_v
 
-            ctx.flags |= Flags.closed_gop
-        if self.metadata.sample_aspect_ratio != 1:
-            ctx.sample_aspect_ratio = self.metadata.sample_aspect_ratio
-        matrix, primaries, transfer = _COLOR_TAGS[self.metadata.color_space]
-        primaries = _COLOR_PRIMARIES.get(self.metadata.color_primaries.lower(), primaries)
-        transfer = _COLOR_TRANSFERS.get(self.metadata.color_transfer.lower(), transfer)
-        ctx.color_range = int(self.metadata.color_range)
-        ctx.colorspace = matrix
-        ctx.color_primaries = primaries
-        ctx.color_trc = transfer
-        creation_time = output_creation_time(datetime.now(timezone.utc))
-        out_v.metadata.update(reencoded_stream_tags(in_v.metadata, creation_time))
-        out_v.disposition = in_v.disposition
-        self.out_stream = out_v
-
-        comment = (
-            None
-            if self.settings is None
-            else settings_comment(self.settings, encoder=self.encoder_name, options=self.encoder_options)
-        )
-        self._source_streams = SourceStreamCopier(
-            self._src,
-            self.dst,
-            self.output_path,
-            video_index=in_v.index,
-            creation_time=creation_time,
-            comment=comment,
-            smart_fragment=self.smart_fragment,
-        )
+            comment = (
+                None
+                if self.settings is None
+                else settings_comment(self.settings, encoder=self.encoder_name, options=self.encoder_options)
+            )
+            self._source_streams = SourceStreamCopier(
+                self._src,
+                self.dst,
+                self.output_path,
+                video_index=in_v.index,
+                creation_time=creation_time,
+                comment=comment,
+                smart_fragment=self.smart_fragment,
+            )
+            opened.pop_all()
 
     def write_host_frame(self, host_yuv: torch.Tensor, pts: int) -> None:
         height = self.metadata.video_height
@@ -598,13 +672,19 @@ class VideoEncoder:
         fmp4: bool = False,
         settings: Mapping[str, object] | None = None,
         frame_generation: bool = False,
+        frame_ticks: int | None = None,
+        resolved: tuple[EncoderSpec, dict[str, str]] | None = None,
+        conversion_stream: torch.Stream | None = None,
     ):
         """``file`` is the output path, or a ``Y4mOutput`` that gets the frames uncompressed in the
         source's bit depth; that needs the CPU ``encoder_vendor`` and ignores ``codec`` and the
         settings. ``encoder_vendor`` is whose encoder runs: the GPU's (NVENC or AMF) or the CPU's
         (``resolve_encoder_vendor``). ``settings`` (from ``settings_tag.job_settings``) become
         the output's comment tag. ``frame_generation`` doubles ``output_fps`` and takes PTS in
-        half the source time base (``jasna.frame_generation.FrameGenerationWriter``)."""
+        half the source time base (``jasna.frame_generation.FrameGenerationWriter``).
+        ``frame_ticks`` paces the frames evenly (``EncodeOrder``); None keeps their timestamps.
+        ``resolved`` is what ``resolve_encoder_options`` already gave for this output; None
+        resolves it from ``encoder_settings``."""
         self.device = torch.device(device)
         self.vendor = vendor_for_device(self.device)
         if self.vendor not in {AcceleratorVendor.NVIDIA, AcceleratorVendor.AMD}:
@@ -614,22 +694,24 @@ class VideoEncoder:
         if encoder_vendor not in {self.vendor, AcceleratorVendor.CPU}:
             raise ValueError(f"A {self.vendor.value} GPU cannot run the {encoder_vendor.value} encoder")
         self.encoder_vendor = encoder_vendor
+        self.stream = conversion_stream
         if isinstance(file, Y4mOutput):
             spec = EncoderSpec("rawvideo", "p010le" if metadata.is_10bit else "nv12", MappingProxyType({}))
             self.encoder_options = {}
+        elif resolved is not None:
+            spec, self.encoder_options = resolved
         else:
             spec, self.encoder_options = resolve_encoder_options(
                 encoder_vendor, codec, metadata, encoder_settings, smart_fragment=smart_fragment,
                 frame_generation=frame_generation,
             )
-        color_variant = _COLOR_VARIANTS.get((metadata.color_space, metadata.color_range))
-        if color_variant is None:
-            raise ValueError(f"Unsupported color space or color range: {metadata.color_space} {metadata.color_range}")
+        color_variant = f"{color_space_of(metadata.color_space).name}_{_RANGE_NAMES[metadata.color_range]}"
         pixel_format = "p010" if spec.ten_bit else "nv12"
         self.metadata = metadata
         self.spec = spec
         self.encoder_name = spec.encoder_name
         self.pts_origin = int(pts_origin)
+        self._frame_ticks = frame_ticks
         self.output_fps = Fraction(
             metadata.video_fps_exact if output_fps is None else output_fps
         ) * (2 if frame_generation else 1)
@@ -662,7 +744,11 @@ class VideoEncoder:
 
     def __enter__(self):
         self._sink.open()
-        self._start_conversion()
+        try:
+            self._start_conversion()
+        except BaseException:
+            self._sink.close()
+            raise
         return self
 
     def _start_conversion(self) -> None:
@@ -682,7 +768,8 @@ class VideoEncoder:
         self._host_yuv: list[torch.Tensor] = []
         self._host_ready: list = []
         self._host_handoff: SlotHandoff | None = None
-        self.stream = new_stream(self.device)
+        if self.stream is None:
+            self.stream = new_stream(self.device)
         if self._cas is not None:
             with stream_context(self.stream):
                 self._cas_luma = torch.empty((height, width), dtype=self._converter.sample_dtype, device=self.device)
@@ -716,7 +803,9 @@ class VideoEncoder:
             self._host_handoff = SlotHandoff(
                 len(self._host_yuv), self._encode_host_frame, name="HostEncodeWorker"
             )
-        self._order = EncodeOrder(hold=ENCODE_BUFFER_SIZE // 2, pts_origin=self.pts_origin)
+        self._order = EncodeOrder(
+            hold=ENCODE_BUFFER_SIZE // 2, pts_origin=self.pts_origin, frame_ticks=self._frame_ticks
+        )
         self._worker_error: Exception | None = None
 
         self._stop_sentinel = object()
@@ -749,6 +838,8 @@ class VideoEncoder:
             )
         finally:
             self._sink.close()
+            # Freed here: at interpreter exit PyAV can no longer free it cleanly.
+            self._cuda_ctx = None
         if copy_rest_of_source and self._worker_error is not None:
             raise self._worker_error
 

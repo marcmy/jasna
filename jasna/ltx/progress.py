@@ -3,15 +3,18 @@ profile once the scan has planned the run), and each pass's timing for the profi
 
 from __future__ import annotations
 
+import logging
+import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import Literal
 
 import torch
 from tqdm import tqdm
 
+from jasna.gpu_memory import stall_memory
 from jasna.ltx import speed
 from jasna.ltx.camera import WINDOW_FRAMES
 from jasna.ltx.inference import (
@@ -21,10 +24,15 @@ from jasna.ltx.inference import (
 )
 from jasna.ltx.windows import WINDOW_HOP, window_work
 from jasna.progressbar import StageProgress
+from jasna.thread_stacks import thread_stack_lines
+
+logger = logging.getLogger(__name__)
 
 SPEED_TEST_FRAMES = WINDOW_FRAMES + WINDOW_HOP
-"""At least two windows per track at every overlap: the speed profile leaves out each canvas's cold first
-window."""
+"""Two full windows at the calibration hop. The profile discards each canvas's cold first window."""
+SPEED_TEST_MIN_FRAMES = 10 * SPEED_TEST_FRAMES
+"""A shorter video runs without the speed test: the test would add over a tenth to the run, and a run
+that short needs no time left."""
 
 
 LtxStage = Literal["scan", "encode", "denoise", "compose"]
@@ -33,10 +41,18 @@ LtxStage = Literal["scan", "encode", "denoise", "compose"]
 ProgressReport = Callable[[float, float, StageProgress], None]
 
 
+FIRST_ENCODE_STAGE = "encode_first_time"
+"""The name the encode pass is reported under while it compiles an encoder graph, which shows as a
+bar that stands still for up to minutes: the GUI says so (``ltx_stage_encode_first_time``)."""
 _STAGE_NUMBER = {"scan": 1, "encode": 2, "denoise": 3, "compose": 4}
 
 
 _STAGE_SHARE = {"scan": 0.02, "encode": 0.08, "denoise": 0.8, "compose": 0.1}
+
+
+STALL_WARN_SECONDS = 60.0
+"""A run that reports no progress for this long gets every thread's stack logged."""
+_STALL_POLL_SECONDS = 5.0
 
 
 class _WallClockMark:
@@ -94,11 +110,15 @@ class Progress:
         self._report = report
         self._started = time.monotonic()
         self._pass_end = self._started
+        self.advanced_at = self._started
+        self.stage: LtxStage | Literal["resume"] | None = None
+        self.position = (0, 0)
         self._done_share = 0.0
         self._reported_fraction = 0.0
         self._timed = False
         self._resumed = False
         self._rates: dict[str, float] = {}
+        self._encode_compiles = False
         self._work: speed.Work | None = None
         self._estimates: dict[str, tuple[float, float]] | None = None
         self.timings: dict[str, speed.PassTiming] = {}
@@ -106,7 +126,7 @@ class Progress:
     def expect(self, rates: dict[str, float]) -> None:
         """The profile's ``rates`` for the run, whose passes start now."""
         self._rates = rates
-        self._started = self._pass_end = time.monotonic()
+        self._started = self._pass_end = self.advanced_at = time.monotonic()
 
     def speed_test(self) -> Progress:
         """The progress of the speed test run before this run, reported as its own step."""
@@ -160,6 +180,14 @@ class Progress:
         """Report ``stage`` as started before its model loads, so loading shows as that pass."""
         self._advanced(stage, 0, 1, None, 0.0, 1.0)
 
+    def checking_saves(self, done: int, total: int) -> None:
+        """A resume checks saved work before it knows which passes it can skip."""
+        self.advanced_at = time.monotonic()
+        self.stage = "resume"
+        self.position = done, total
+        if self._report is not None:
+            self._report(self._reported_fraction, 0.0, StageProgress("resume", 1, 1, done / total, 0.0))
+
     def skip(self, *stages: LtxStage) -> None:
         """Count ``stages`` as done, for a run that reuses their results."""
         for stage in stages:
@@ -200,6 +228,9 @@ class Progress:
         so far, ``profiled_done`` the profile's seconds of its work done and ``pace_ratio``
         its measured seconds per profile second. Returns the run's seconds left the
         profile gives, if any."""
+        self.advanced_at = time.monotonic()
+        self.stage = stage
+        self.position = done, total
         stage_fraction = min(1.0, done / total) if total else 1.0
         profile_stage_left = self._profile_stage_left(stage, paced_left, profiled_done, pace_ratio)
         left = None
@@ -208,7 +239,8 @@ class Progress:
             left = profile_stage_left + sum(sum(self._estimates[s]) for s in later)
         if self._report is not None:
             stage_left = profile_stage_left if profile_stage_left is not None else paced_left or 0.0
-            step = StageProgress(stage, _STAGE_NUMBER[stage], len(_STAGE_NUMBER), stage_fraction, stage_left)
+            name = FIRST_ENCODE_STAGE if stage == "encode" and self._encode_compiles else stage
+            step = StageProgress(name, _STAGE_NUMBER[stage], len(_STAGE_NUMBER), stage_fraction, stage_left)
             elapsed = time.monotonic() - self._started
             if left is not None:
                 fraction, seconds_left = elapsed / (elapsed + left), left
@@ -230,6 +262,47 @@ class Progress:
         self.timings[stage] = timing
 
 
+class StallWatch:
+    """While entered, logs what every thread is doing once ``progress`` has reported nothing for
+    ``STALL_WARN_SECONDS``, and again each time the silence has doubled. The wait stays doubled
+    after progress resumes, so a GPU whose steps take that long is not logged at every step."""
+
+    def __init__(self, progress: Progress) -> None:
+        self._progress = progress
+        self._wait = STALL_WARN_SECONDS
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="LtxStallWatch", daemon=True)
+
+    def check(self, now: float) -> None:
+        quiet = now - self._progress.advanced_at
+        if quiet < self._wait:
+            return
+        self._wait *= 2
+        stage = self._progress.stage
+        where = f"in the {stage} pass" if stage is not None else "before its first pass"
+        lines = [f"LTX has reported no progress for {quiet:.0f} s {where}"]
+        done, total = self._progress.position
+        if stage == "compose" and total > 1:
+            lines.append(f"Compose submitted {done}/{total} frames")
+        if stage == "resume":
+            lines.append(f"Checked {done}/{total} saved windows")
+        lines.append(stall_memory())
+        lines.extend(thread_stack_lines(excluding=self._thread.name))
+        logger.warning("\n".join(lines))
+
+    def _run(self) -> None:
+        while not self._stop.wait(_STALL_POLL_SECONDS):
+            self.check(time.monotonic())
+
+    def __enter__(self) -> StallWatch:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self._stop.set()
+        self._thread.join()
+
+
 class StageBar:
     def __init__(self, progress: Progress, stage: LtxStage, bar: tqdm, marks: Callable[[], TimingMark]) -> None:
         self._progress = progress
@@ -242,7 +315,7 @@ class StageBar:
         self._warm_from: tuple[float, int, float] | None = None
         self._windows: list[tuple[int, int, TimingMark, TimingMark]] = []
         self._waits: list[tuple[TimingMark, TimingMark]] = []
-        self._tracks: list[tuple[int, int, int, TimingMark, list[tuple[int, TimingMark]]]] = []
+        self._tracks: list[tuple[int, tuple[int, ...], int, TimingMark, list[tuple[int, TimingMark]]]] = []
         progress._advanced(stage, 0, bar.total, None, 0.0, 1.0)
 
     def update(self, n: int) -> None:
@@ -300,21 +373,39 @@ class StageBar:
         end.record()
         self._waits.append((start, end))
 
+    def full_window_seconds(self, canvas: int) -> float:
+        """The profile's seconds for one full window of ``canvas`` in this pass, 0 when the
+        profile does not cover the run."""
+        return self._progress.profiled_seconds(self._stage, 0, {canvas: 1.0})
+
+    def encoder_graph_seconds(self) -> float:
+        """What the profile says loading one encoder graph costs (``speed.encoder_graph_seconds``)."""
+        return speed.encoder_graph_seconds(self._progress._rates)
+
+    def runs_graphs(self, graphs: Iterable[tuple[int, int]]) -> None:
+        """The ``(canvas, frames)`` encoder graphs this encode pass runs: with one this PC has not
+        met (``speed.compiles_a_graph``) the pass is reported as ``FIRST_ENCODE_STAGE``."""
+        self._progress._encode_compiles = speed.compiles_a_graph(self._progress._rates, graphs)
+
     def windows_done(self, canvas: int, work: float) -> None:
         """Count ``work`` full windows of ``canvas`` as done toward the time left."""
         self._windows_done[canvas] += work
 
-    def track(self, canvas: int, frames: int, steps: int) -> Callable[[int], None]:
-        """``advance`` for the denoise of one track of ``frames`` windows: counts its window-steps
-        and marks the stream at the track's start and after each window group's step, for
-        ``PassTiming.add_track``."""
+    def tracks(self, canvas: int, frames: Sequence[int], steps: int) -> Callable[[int], None]:
+        """``advance`` for the denoise of tracks whose windows run at ``frames`` (in order) and
+        take each step together: ``advance(n)`` counts the next n windows done with a step and
+        marks the stream, as it is marked now, for ``PassTiming.add_tracks``."""
         start = self._marks()
         start.record()
         marks: list[tuple[int, TimingMark]] = []
-        self._tracks.append((canvas, frames, steps, start, marks))
+        self._tracks.append((canvas, tuple(frames), steps, start, marks))
+        done = 0
 
         def advance(n: int) -> None:
-            self.windows_done(canvas, n / steps * window_work(frames))
+            nonlocal done
+            work = sum(window_work(frames[(done + offset) % len(frames)]) for offset in range(n))
+            done += n
+            self.windows_done(canvas, work / steps)
             self._count(n)
             mark = self._marks()
             mark.record()
@@ -338,11 +429,15 @@ class StageBar:
         for canvas, frames, steps, start, marks in self._tracks:
             if marks:
                 marks[-1][1].synchronize()
-            timing.add_track(canvas, frames, steps, [(n, start.elapsed_time(mark) / 1000) for n, mark in marks])
+            timing.add_tracks(canvas, frames, steps, [(n, start.elapsed_time(mark) / 1000) for n, mark in marks])
         self._progress._finished(self._stage, timing)
 
     def __enter__(self) -> StageBar:
         return self
 
-    def __exit__(self, *_exc) -> None:
-        self.close()
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        if exc_type is None:
+            self.close()
+        else:
+            # A retry starts a new bar and credits committed tracks itself.
+            self._bar.close()

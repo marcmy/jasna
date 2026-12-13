@@ -1,6 +1,6 @@
 """The LTX restoration plan of a video: its mosaic tracks (``tracks.py``), each with one zooming
-camera sliced into 121-frame windows (a track that fits one window gets a shorter one,
-``windows.py``) on a 512 px canvas, or 768 px for large mosaics when allowed. Windows of a
+camera sliced into 121-frame windows (a short track's window and a long track's last one
+run only the frames they hold, ``windows.py``) on a 512 px canvas, or 768 px for large mosaics when allowed. Windows of a
 track are denoised together and share their overlapping latent frames. With routing on, a track
 whose mosaic stays small is restored by BasicVSR++ on 256 px crops instead (``track_restorer``).
 Stereo VR (side by side or top/bottom) plans the left eye on its own and gives the right eye
@@ -40,13 +40,17 @@ from jasna.ltx.tracks import (
     restart_cameras,
     support_box,
 )
-from jasna.ltx.windows import Window, track_window_frames, window_starts
+from jasna.ltx.windows import Window, window_frames, window_starts
 from jasna.tracking.clip_tracker import shorter_than_min_duration
 from jasna.vr180 import StereoLayout
 
 LARGE_CANVAS = 768
 LARGE_CANVAS_MIN_SIDE = 640
 BASICVSRPP_CANVAS = 256
+# Up to this frame height a routed track's crop fits BASICVSRPP_CANVAS unscaled (1080p films:
+# median 178 px, none over 256). A taller video has more pixels in the same mosaic, which
+# BasicVSR++ would shrink and LTX keeps, so its share counts as if the video were this high.
+BASICVSRPP_FULL_DETAIL_HEIGHT = 1080
 
 Restorer = Literal["ltx", "basicvsrpp"]
 
@@ -72,11 +76,12 @@ def ltx_plans(plans: Sequence[TrackPlan]) -> list[TrackPlan]:
 
 def track_restorer(boxes: Sequence[Box], *, frame_h: int, basicvsrpp_below: float | None) -> Restorer:
     """BasicVSR++ for a track whose largest mosaic box side over its whole life stays under
-    ``basicvsrpp_below`` of the frame (eye) height; LTX otherwise, or with no threshold."""
+    ``basicvsrpp_below`` of the frame (eye) height, of ``BASICVSRPP_FULL_DETAIL_HEIGHT`` for a
+    taller frame; LTX otherwise, or with no threshold."""
     if basicvsrpp_below is None:
         return "ltx"
     largest = max(max(x2 - x1, y2 - y1) for x1, y1, x2, y2 in boxes)
-    return "basicvsrpp" if largest < basicvsrpp_below * frame_h else "ltx"
+    return "basicvsrpp" if largest < basicvsrpp_below * min(frame_h, BASICVSRPP_FULL_DETAIL_HEIGHT) else "ltx"
 
 
 def plan_summary(frames: int, cuts: int, plans: Sequence[TrackPlan]) -> str:
@@ -173,24 +178,23 @@ def plan_track(
         if canvas != PLAN_CANVAS:
             camera = [letterbox(crop.crop_box, canvas) for crop in camera]
         window_crops = lambda local: tuple(camera[local : local + WINDOW_FRAMES])
-    frames = track_window_frames(len(polygons)) if restorer == "ltx" else WINDOW_FRAMES
-    windows = tuple(
-        Window(
+    windows = []
+    for offset, local in enumerate(window_starts(len(polygons), window_hop)):
+        real_frames = min(WINDOW_FRAMES, len(polygons) - local)
+        windows.append(Window(
             index=first_index + offset,
             track_id=track.track_id,
             start=start + local,
-            real_frames=min(WINDOW_FRAMES, len(polygons) - local),
+            real_frames=real_frames,
             crops=window_crops(local),
-            frames=frames,
-        )
-        for offset, local in enumerate(window_starts(len(polygons), window_hop))
-    )
+            frames=window_frames(real_frames) if restorer == "ltx" else WINDOW_FRAMES,
+        ))
     return TrackPlan(
         track_id=track.track_id,
         start=start,
         polygons=tuple(polygons),
         presence=handover_presence(len(own), lead_in, lead_out),
-        windows=windows,
+        windows=tuple(windows),
         window_hop=window_hop,
         restorer=restorer,
     )

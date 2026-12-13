@@ -5,11 +5,8 @@ import numpy as np
 import torch
 import pytest
 
+from conftest import requires_nvidia
 from jasna.mosaic.yolo import YoloMosaicDetectionModel, _batched_nms_keep
-
-tensorrt_gpu_only = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.version.hip is not None, reason="the TensorRT YOLO path runs on NVIDIA only"
-)
 
 
 def _mock_engine_path():
@@ -97,16 +94,16 @@ class TestYoloCall:
         pred[0, 5, 0] = 100.0
         mock_ab.return_value = (pred, torch.ones(1, 1, 4, 4))
 
-        scores, masks = model.scan_scores_masks(
-            torch.zeros(1, 3, 4, 4, dtype=torch.uint8),
-            mask_hw=(4, 4),
-        )
+        frames = torch.zeros(1, 3, 4, 4, dtype=torch.uint8)
+        scores, masks = model.scan_scores_masks(frames, mask_hw=(4, 4))
+        discovery, unused = model.scan_scores_masks(frames, mask_hw=None)
 
+        assert unused is None and torch.equal(discovery, scores)
         assert scores.tolist() == pytest.approx([0.9])
         assert masks[0].sum().item() == 4
         assert masks[0, 1:3, 1:3].all()
 
-    @tensorrt_gpu_only
+    @requires_nvidia
     @pytest.mark.usefixtures("nvidia_vendor")
     def test_call_no_detections(self):
         model, mock_runner = _build_yolo_model(batch_size=1, imgsz=640)
@@ -123,7 +120,7 @@ class TestYoloCall:
         assert det.boxes_xyxy[0].shape[0] == 0
         assert len(det.masks) == 1
 
-    @tensorrt_gpu_only
+    @requires_nvidia
     @pytest.mark.usefixtures("nvidia_vendor")
     def test_call_with_detections(self):
         model, mock_runner = _build_yolo_model(batch_size=1, imgsz=640)

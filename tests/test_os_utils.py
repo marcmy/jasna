@@ -12,6 +12,13 @@ from jasna import os_utils
 pytestmark = pytest.mark.usefixtures("nvidia_vendor")
 
 
+@pytest.fixture(autouse=True)
+def _program_path_not_remembered_between_tests():
+    os_utils._running_windows_program.cache_clear()
+    yield
+    os_utils._running_windows_program.cache_clear()
+
+
 def test_frozen_linux_application_executable_ignores_the_python_placeholder(monkeypatch) -> None:
     monkeypatch.setattr(os_utils, "is_frozen", lambda: True)
     monkeypatch.setattr(os_utils.sys, "platform", "linux")
@@ -43,6 +50,26 @@ def test_frozen_windows_application_executable_uses_complete_running_module_path
     monkeypatch.setattr(os_utils.sys, "executable", "C:/relocated/app/python.exe")
 
     assert os_utils.get_application_executable() == path
+
+
+def test_frozen_windows_application_executable_loads_the_system_library_once(monkeypatch) -> None:
+    import ctypes
+
+    loaded = []
+
+    def module_path(module, buffer, size):
+        buffer.value = "C:/app/jasna.exe"
+        return len(buffer.value)
+
+    def load(name, **kwargs):
+        loaded.append(name)
+        return types.SimpleNamespace(GetModuleFileNameW=module_path)
+    monkeypatch.setattr(ctypes, "WinDLL", load, raising=False)
+    monkeypatch.setattr(os_utils, "is_frozen", lambda: True)
+    monkeypatch.setattr(os_utils.sys, "platform", "win32")
+
+    assert [os_utils.get_application_executable() for _ in range(3)] == ["C:/app/jasna.exe"] * 3
+    assert loaded == ["kernel32"]
 
 
 def test_frozen_windows_application_executable_reports_module_lookup_failure(monkeypatch) -> None:
@@ -179,10 +206,40 @@ def test_library_path_keeps_only_folders_outside_the_app(library_path, expected)
     assert child["HOME"] == "/home/me"
 
 
+@pytest.mark.parametrize(
+    ("environment", "child_visible"),
+    [
+        ({}, None),
+        ({"CUDA_VISIBLE_DEVICES": "GPU-4090", "JASNA_CUDA_LIMITED_TO": "GPU-4090"}, None),
+        ({"CUDA_VISIBLE_DEVICES": "1"}, "1"),
+        # The user's "0,1" that Jasna narrowed to its second GPU is not kept anywhere, so the child sees every GPU.
+        ({"CUDA_VISIBLE_DEVICES": "1", "JASNA_CUDA_LIMITED_TO": "1"}, None),
+    ],
+    ids=["neither", "jasna-limit", "user-value", "jasna-limit-inside-user-value"],
+)
+def test_a_started_program_gets_no_gpu_limit_jasna_set_itself(environment, child_visible) -> None:
+    child = os_utils.without_jasna_gpu_limit({"HOME": "/home/me", **environment})
+
+    assert child.get("CUDA_VISIBLE_DEVICES") == child_visible
+    assert "JASNA_CUDA_LIMITED_TO" not in child
+    assert child["HOME"] == "/home/me"
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_jasna_started_again_after_an_update_picks_its_gpu_itself(monkeypatch, platform) -> None:
+    monkeypatch.setattr(os_utils.sys, "platform", platform)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-4090")
+    monkeypatch.setenv("JASNA_CUDA_LIMITED_TO", "GPU-4090")
+
+    environment = os_utils.host_program_environment()
+
+    assert "CUDA_VISIBLE_DEVICES" not in environment and "JASNA_CUDA_LIMITED_TO" not in environment
+
+
 def test_frozen_linux_host_programs_lose_the_bundle_library_folders(monkeypatch) -> None:
     monkeypatch.setattr(os_utils, "is_frozen", lambda: True)
     monkeypatch.setattr(os_utils.sys, "platform", "linux")
-    monkeypatch.setattr(os_utils.sys, "executable", "/opt/jasna/jasna")
+    monkeypatch.setattr(os_utils, "get_application_executable", lambda: "/opt/jasna/jasna")
     monkeypatch.setenv("LD_LIBRARY_PATH", "/opt/jasna/nvvfx/libs:/usr/local/cuda/lib64")
 
     assert os_utils.host_program_environment()["LD_LIBRARY_PATH"] == "/usr/local/cuda/lib64"
@@ -198,6 +255,20 @@ def test_host_programs_inherit_the_environment_without_the_main_process_marker(m
 
     assert "JASNA_MAIN_PID" not in environment
     assert environment["JASNA_TEST_SETTING"] == "kept"
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+@pytest.mark.parametrize("frozen", [True, False])
+def test_only_a_release_hides_its_tcl_folders_from_host_programs(monkeypatch, platform, frozen) -> None:
+    monkeypatch.setattr(os_utils, "is_frozen", lambda: frozen)
+    monkeypatch.setattr(os_utils.sys, "platform", platform)
+    monkeypatch.setattr(os_utils, "get_application_executable", lambda: "/opt/jasna/jasna")
+    for name in ("TCL_LIBRARY", "TK_LIBRARY", "TCLLIBPATH"):
+        monkeypatch.setenv(name, "/opt/jasna/tcl")
+
+    environment = os_utils.host_program_environment()
+
+    assert [name in environment for name in ("TCL_LIBRARY", "TK_LIBRARY", "TCLLIBPATH")] == [not frozen] * 3
 
 
 def test_subprocess_window_options_are_empty_off_windows(monkeypatch) -> None:
@@ -228,7 +299,7 @@ def test_subprocess_window_options_hide_the_window_on_windows(monkeypatch) -> No
 def test_frozen_app_uses_its_bundled_executable_even_with_one_on_path(monkeypatch, tmp_path, system_ffmpeg) -> None:
     # A frozen release ships its own ffmpeg; a wrong-version system copy must not win.
     monkeypatch.setattr(os_utils.sys, "frozen", True, raising=False)
-    monkeypatch.setattr(os_utils.sys, "executable", str(tmp_path / "jasna"), raising=False)
+    monkeypatch.setattr(os_utils, "get_application_executable", lambda: str(tmp_path / "jasna"))
     monkeypatch.setattr(os_utils.shutil, "which", lambda exe: system_ffmpeg)
     monkeypatch.setattr(os_utils, "_bundled_exe_filename", lambda name: name)
     ffmpeg = tmp_path / "tools" / "ffmpeg"
@@ -454,3 +525,94 @@ def test_commit_file_waits_for_another_program_only_on_windows(monkeypatch, tmp_
         with pytest.raises(PermissionError):
             os_utils.commit_file(partial, target)
         assert not target.exists()
+
+
+def _windows_slows_this_process_without_focus(slowed: bool | None = None) -> tuple[bool, bool]:
+    """(the process decided it, it is slowed) as Windows reports it; ``slowed`` sets it first."""
+    import ctypes
+    from ctypes import wintypes
+
+    class PowerThrottling(ctypes.Structure):
+        _fields_ = [("version", wintypes.ULONG), ("control_mask", wintypes.ULONG), ("state_mask", wintypes.ULONG)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    for function in (kernel32.GetProcessInformation, kernel32.SetProcessInformation):
+        function.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    state = PowerThrottling(1, 0x1, int(bool(slowed)))
+    if slowed is not None and not kernel32.SetProcessInformation(kernel32.GetCurrentProcess(), 4, ctypes.byref(state), ctypes.sizeof(state)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    state = PowerThrottling(1, 0, 0)
+    if not kernel32.GetProcessInformation(kernel32.GetCurrentProcess(), 4, ctypes.byref(state), ctypes.sizeof(state)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return bool(state.control_mask & 0x1), bool(state.state_mask & 0x1)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows slows processes without focus")
+def test_a_process_windows_would_slow_without_focus_keeps_full_speed() -> None:
+    assert _windows_slows_this_process_without_focus(slowed=True) == (True, True)
+
+    assert os_utils.keep_full_speed_without_focus() is True
+
+    assert _windows_slows_this_process_without_focus() == (True, False)
+
+
+def _system_requests_of_this_program() -> int:
+    """How many "keep the system awake" requests ``powercfg /requests`` lists for this program."""
+    import psutil
+
+    listing = subprocess.run(["powercfg", "/requests"], capture_output=True, text=True)
+    if listing.returncode != 0:
+        pytest.skip("powercfg /requests needs an administrator")
+    program = os.path.splitdrive(psutil.Process().exe())[1].lower()
+    section = listing.stdout.split("SYSTEM:", 1)[1].split("\n\n", 1)[0]
+    return sum(line.lower().endswith(program) for line in section.splitlines() if line.startswith("[PROCESS]"))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows power requests")
+def test_windows_stays_awake_only_while_kept_awake() -> None:
+    before = _system_requests_of_this_program()
+
+    with os_utils.keep_system_awake():
+        assert _system_requests_of_this_program() == before + 1
+
+    assert _system_requests_of_this_program() == before
+
+
+def test_there_is_no_speed_to_keep_outside_windows(monkeypatch) -> None:
+    monkeypatch.setattr(os_utils.sys, "platform", "linux")
+
+    assert os_utils.keep_full_speed_without_focus() is False
+
+
+def test_linux_memory_obeys_tightest_ancestor_and_allows_file_cache(tmp_path):
+    parent = tmp_path / "jobs"
+    worker = parent / "worker"
+    worker.mkdir(parents=True)
+    (parent / "memory.max").write_text("1000")
+    (parent / "memory.current").write_text("900")
+    (parent / "memory.stat").write_text("anon 650\ninactive_file 120\n")
+    (worker / "memory.max").write_text("max")
+    assert os_utils.linux_available_memory(2000, tmp_path, "0::/jobs/worker") == 220
+    assert os_utils.linux_available_memory(70, tmp_path, "0::/jobs/worker") == 70
+    (worker / "memory.max").write_text("180")
+    (worker / "memory.current").write_text("200")
+    assert os_utils.linux_available_memory(2000, tmp_path, "0::/jobs/worker") == 0
+
+
+def test_linux_memory_checks_the_container_root_and_handles_missing_controllers(tmp_path):
+    assert os_utils.linux_available_memory(80, tmp_path, "0::/") == 80
+    (tmp_path / "memory.max").write_text("120")
+    (tmp_path / "memory.current").write_text("90")
+    assert os_utils.linux_available_memory(80, tmp_path, "0::/") == 30
+
+
+def test_linux_memory_uses_v1_limit_on_a_hybrid_container_host(tmp_path):
+    memory = tmp_path / "memory"
+    memory.mkdir()
+    membership = "8:memory:/docker/box\n0::/docker/box"
+    (memory / "memory.limit_in_bytes").write_text("1000")
+    (memory / "memory.usage_in_bytes").write_text("800")
+    (memory / "memory.stat").write_text("inactive_file 10\ntotal_inactive_file 50\n")
+    assert os_utils.linux_available_memory(2000, tmp_path, membership) == 250
+    assert os_utils.linux_available_memory(90, tmp_path, membership) == 90

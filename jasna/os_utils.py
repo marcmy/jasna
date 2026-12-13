@@ -1,4 +1,5 @@
 import atexit
+import functools
 import logging
 import os
 import secrets
@@ -27,22 +28,33 @@ def get_application_executable() -> str:
         # CPython placeholder in the distribution rather than the compiled app.
         return os.readlink("/proc/self/exe")
     if sys.platform == "win32" and is_frozen():
-        import ctypes
-        from ctypes import wintypes
-
-        module_path = ctypes.WinDLL("kernel32", use_last_error=True).GetModuleFileNameW
-        module_path.argtypes = [wintypes.HMODULE, wintypes.LPWSTR, wintypes.DWORD]
-        module_path.restype = wintypes.DWORD
-        size = 260
-        while True:
-            buffer = ctypes.create_unicode_buffer(size)
-            length = module_path(None, buffer, size)
-            if not length:
-                raise ctypes.WinError(ctypes.get_last_error())
-            if length < size:
-                return buffer.value
-            size *= 2
+        return _running_windows_program()
     return sys.executable
+
+
+@functools.cache
+def _running_windows_program() -> str:
+    """Path of this process's .exe. Asked once: it cannot change, and every ask loaded kernel32 again."""
+    import ctypes
+    from ctypes import wintypes
+
+    module_path = ctypes.WinDLL("kernel32", use_last_error=True).GetModuleFileNameW
+    module_path.argtypes = [wintypes.HMODULE, wintypes.LPWSTR, wintypes.DWORD]
+    module_path.restype = wintypes.DWORD
+    size = 260
+    while True:
+        buffer = ctypes.create_unicode_buffer(size)
+        length = module_path(None, buffer, size)
+        if not length:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if length < size:
+            return buffer.value
+        size *= 2
+
+
+def install_dir() -> Path:
+    """The folder of the running application: in a release, its install folder."""
+    return Path(get_application_executable()).parent
 
 
 def _bundled_exe_filename(name: str) -> str:
@@ -58,7 +70,7 @@ def _find_bundled_executable(name: str) -> Path | None:
     exe = _bundled_exe_filename(name)
     # Nuitka standalone has no _internal/ (a PyInstaller-ism); bundled tools sit at the
     # dist root next to the binary, alongside model_weights/ and assets/.
-    base = Path(sys.executable).parent
+    base = install_dir()
 
     if name in {"ffmpeg", "ffprobe"}:
         p = base / "tools" / exe
@@ -164,6 +176,88 @@ def drop_console_window() -> None:
     _redirect_std_streams_to_null()
 
 
+def keep_full_speed_without_focus() -> bool:
+    """Tell Windows to run this process at full speed also while none of its windows has the focus.
+    Left alone, Windows slows such a process to save power (on a CPU with fast and slow cores it runs
+    on the slow ones), and a restoration job is mostly a process nobody looks at. Each process sets
+    it for itself; children do not inherit it. ``False`` where there is nothing to set."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    class PowerThrottling(ctypes.Structure):
+        _fields_ = [("version", wintypes.ULONG), ("control_mask", wintypes.ULONG), ("state_mask", wintypes.ULONG)]
+
+    process_power_throttling = 4
+    execution_speed = 0x1
+    decided_here_never_slowed = PowerThrottling(version=1, control_mask=execution_speed, state_mask=0)
+    kernel32 = ctypes.windll.kernel32
+    return bool(
+        kernel32.SetProcessInformation(
+            wintypes.HANDLE(kernel32.GetCurrentProcess()),
+            process_power_throttling,
+            ctypes.byref(decided_here_never_slowed),
+            ctypes.sizeof(decided_here_never_slowed),
+        )
+    )
+
+
+@contextmanager
+def keep_system_awake():
+    """While inside, Windows does not put the PC to sleep for being idle (a running restoration
+    looks idle to it: nobody touches the mouse or keyboard). A power request, not
+    SetThreadExecutionState, because it belongs to the process, not to the thread that asked,
+    and a GUI job runs across threads. It shows in ``powercfg /requests``. Sleep the user picks
+    and shutdown still happen. Nothing to do outside Windows."""
+    if sys.platform != "win32":
+        yield
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    class DetailedReason(ctypes.Structure):
+        _fields_ = [("localized_reason_module", wintypes.HMODULE), ("localized_reason_id", wintypes.ULONG),
+                    ("reason_string_count", wintypes.ULONG), ("reason_strings", ctypes.POINTER(wintypes.LPWSTR))]
+
+    class Reason(ctypes.Union):
+        _fields_ = [("detailed", DetailedReason), ("simple_reason_string", wintypes.LPWSTR)]
+
+    class ReasonContext(ctypes.Structure):
+        _fields_ = [("version", wintypes.ULONG), ("flags", wintypes.DWORD), ("reason", Reason)]
+
+    context_version = 0
+    simple_string = 0x1
+    context = ReasonContext(context_version, simple_string)
+    context.reason.simple_reason_string = "Jasna is restoring a video"
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.PowerCreateRequest.argtypes = [ctypes.POINTER(ReasonContext)]
+    kernel32.PowerCreateRequest.restype = wintypes.HANDLE
+    kernel32.PowerSetRequest.argtypes = [wintypes.HANDLE, ctypes.c_int]
+    kernel32.PowerSetRequest.restype = wintypes.BOOL
+    kernel32.PowerClearRequest.argtypes = [wintypes.HANDLE, ctypes.c_int]
+    kernel32.PowerClearRequest.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    request = kernel32.PowerCreateRequest(ctypes.byref(context))
+    if request == wintypes.HANDLE(-1).value:
+        logger.warning("Windows may sleep during the job: no power request (%s)", ctypes.WinError(ctypes.get_last_error()))
+        yield
+        return
+    system_required = 1
+    held = kernel32.PowerSetRequest(request, system_required)
+    if not held:
+        logger.warning("Windows may sleep during the job: power request refused (%s)", ctypes.WinError(ctypes.get_last_error()))
+    try:
+        yield
+    finally:
+        if held:
+            kernel32.PowerClearRequest(request, system_required)
+        kernel32.CloseHandle(request)
+
+
 def escape_unencodable_output(*streams) -> None:
     """Keep each stream's encoding but write characters it cannot encode as escapes. A Windows
     pipe uses the locale code page (e.g. cp1252), so printing a non-ASCII filename would crash."""
@@ -225,15 +319,31 @@ def without_app_library_path(environment: Mapping[str, str], app_dir: PurePosixP
     return child
 
 
+def without_jasna_gpu_limit(environment: Mapping[str, str]) -> dict[str, str]:
+    """``environment`` without the GPU limit this Jasna set at its start (``nvidia_gpus.limit_cuda_to``, which marks
+    it with ``LIMITED_TO_ENV``), so the program, or the Jasna an update starts again, picks its card itself. A
+    ``CUDA_VISIBLE_DEVICES`` the user set stays. When Jasna narrowed the user's own list, that list is kept nowhere,
+    so the program sees every GPU."""
+    from jasna.nvidia_gpus import LIMITED_TO_ENV
+
+    child = dict(environment)
+    if child.pop(LIMITED_TO_ENV, None) is not None:
+        child.pop("CUDA_VISIBLE_DEVICES", None)
+    return child
+
+
 def host_program_environment() -> dict[str, str]:
     """Environment for programs of the user's system that Jasna starts (shutdown, the user's own
     commands, the file manager, the update helper and the Jasna it starts again): without Jasna's
-    main-process marker, which makes a Jasna started from it exit at once, and on Linux without the
-    app's library folders."""
-    environment = {name: value for name, value in os.environ.items() if name != "JASNA_MAIN_PID"}
+    main-process marker, which makes a Jasna started from it exit at once, without the GPU limit
+    Jasna set itself, without the Tcl folders a release points at its own copy, which no other
+    program may load and a release refuses to start with, and on Linux without the app's library
+    folders."""
+    own = {"JASNA_MAIN_PID", *(("TCL_LIBRARY", "TK_LIBRARY", "TCLLIBPATH") if is_frozen() else ())}
+    environment = without_jasna_gpu_limit({name: value for name, value in os.environ.items() if name not in own})
     if sys.platform != "linux":
         return environment
-    app_dir = PurePosixPath(sys.executable).parent if is_frozen() else PurePosixPath(sys.prefix)
+    app_dir = PurePosixPath(install_dir()) if is_frozen() else PurePosixPath(sys.prefix)
     return without_app_library_path(environment, app_dir)
 
 
@@ -285,6 +395,43 @@ def tvai_setup_problems(ffmpeg_path: str) -> list[TvaiSetupProblem]:
     return problems
 
 
+def linux_available_memory(available: int, root: Path, membership: str) -> int:
+    """Bound host MemAvailable by each visible memory controller limit, allowing reclaimable file cache."""
+    group = "/"
+    limit_file, usage_file = "memory.max", "memory.current"
+    for line in membership.splitlines():
+        fields = line.split(":", 2)
+        if len(fields) != 3 or not fields[2].startswith("/"):
+            continue
+        hierarchy, controllers, path = fields
+        if hierarchy == "0" and not controllers:
+            group = path
+        # A hybrid host can report a unified group but still enforce RAM limits through v1.
+        if "memory" in controllers.split(","):
+            root = root / "memory"
+            group = path
+            limit_file, usage_file = "memory.limit_in_bytes", "memory.usage_in_bytes"
+            break
+    directory = root / os.path.normpath(group).lstrip(os.sep)
+    while True:
+        try:
+            limit = (directory / limit_file).read_text().strip()
+            if limit != "max":
+                used = int((directory / usage_file).read_text())
+                try:
+                    stats = dict(line.split() for line in (directory / "memory.stat").read_text().splitlines())
+                except OSError:
+                    stats = {}
+                reclaimable = int(stats.get("total_inactive_file", stats.get("inactive_file", 0)))
+                available = min(available, max(0, int(limit) - max(0, used - reclaimable)))
+        except (OSError, ValueError):
+            # The controller can be absent below a limited ancestor.
+            pass
+        if directory == root:
+            return available
+        directory = directory.parent
+
+
 def committable_bytes() -> int:
     """Memory this process can still take before the system runs out: on Windows the commit
     left (RAM plus page file, which page-locked RAM also counts against), elsewhere the
@@ -306,7 +453,14 @@ def committable_bytes() -> int:
         return status.ullAvailPageFile
     import psutil
 
-    return psutil.virtual_memory().available
+    available = psutil.virtual_memory().available
+    if sys.platform != "linux":
+        return available
+    try:
+        membership = Path("/proc/self/cgroup").read_text()
+    except OSError:
+        membership = ""
+    return linux_available_memory(available, Path("/sys/fs/cgroup"), membership)
 
 
 def get_user_config_dir(app_name: str) -> Path:

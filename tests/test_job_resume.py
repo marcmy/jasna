@@ -118,6 +118,15 @@ def test_fingerprint_ignores_progress_working_directory_and_decoder(job, tmp_pat
     assert job_fingerprints(config, source, output, metadata, None) == job_fingerprints(changed, source, output, metadata, None)
 
 
+def test_the_switch_for_scenes_with_mosaics_keeps_the_saved_work_of_a_video_with_ranges(job):
+    config, source, output, metadata = job
+    plan = _plan((SegmentRange(1.0, 2.0),))
+
+    assert job_fingerprints(replace(config, auto_segments=True), source, output, metadata, plan) == job_fingerprints(
+        config, source, output, metadata, plan
+    )
+
+
 def test_changed_lut_contents_redo_the_output_even_with_same_size_and_timestamp(job, tmp_path):
     config, source, output, metadata = job
     lut = tmp_path / "colors.cube"
@@ -394,12 +403,12 @@ def test_denoise_keeps_ltx_latents_unless_routed_mosaics_were_restored_with_it(j
 
 
 def test_find_ranges_checkpoint_with_effective_codec(job):
-    from jasna.session_factory import segment_job_config
+    from jasna.segment_job import segment_job_config
 
     config, source, output, metadata = job
     config = replace(config, codec="av1")
     segments = (SegmentRange(1, 2),)
-    ResumeJob(segment_job_config(config, "hevc", source), source, output, metadata, _plan(segments)).prepare()
+    ResumeJob(segment_job_config(config, "hevc"), source, output, metadata, _plan(segments)).prepare()
     probe, restoration_probe, validate, keyframes = _splice_patches(metadata)
     with probe, restoration_probe, validate, keyframes:
         assert find_resume_output(config, source, output, segments) == output
@@ -501,7 +510,7 @@ def test_output_only_settings_keep_the_latent_fingerprint(job, tmp_path, change)
 @pytest.mark.parametrize("change", [
     {"ltx_seed": 1}, {"ltx_model": "distilled2"}, {"ltx_window_hop": 104}, {"ltx_large_canvas": False},
     {"detection_score_threshold": 0.5}, {"batch_size": 8}, {"fp16": False}, {"retarget_high_fps": "on"},
-    {"vr_mode": "off"},
+    {"vr_mode": "off"}, {"min_detection_duration": 9},
 ])
 def test_scan_encode_and_denoise_settings_change_the_latent_fingerprint(job, change):
     config, source, output, metadata = job

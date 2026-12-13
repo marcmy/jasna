@@ -89,12 +89,14 @@ def job_settings(
     vr: VrModeResolution,
     ltx_weights: str | None,
     ltx_large_canvas: bool | None,
+    basicvsrpp_tensorrt: bool | None,
     frame_rate: FrameRateRetarget,
     deinterlace: DeinterlaceName,
 ) -> dict[str, object]:
     """Everything that shapes the restored picture, except the encoder options, which
     ``settings_comment`` adds. ``segments`` carry their resolved restorations;
-    ``ltx_large_canvas``, ``frame_rate`` and ``deinterlace`` are what the run did, not the request."""
+    ``ltx_large_canvas``, ``basicvsrpp_tensorrt`` (None for a job without that model),
+    ``frame_rate`` and ``deinterlace`` are what the run did, not the request."""
     settings: dict[str, object] = {"jasna": __version__, "schema": SETTINGS_TAG_SCHEMA}
     if models == {"none"}:
         settings["restoration"] = "none"
@@ -107,12 +109,10 @@ def job_settings(
             "scene_cuts": config.scene_detection,
         }
     if "basicvsrpp" in models:
-        from jasna.accelerator import is_amd_device
-
         basicvsrpp: dict[str, object] = {
             "model": config.model_path("basicvsrpp").name,
             "fp16": config.fp16,
-            "tensorrt": config.compile_basicvsrpp and not is_amd_device(config.device),
+            "tensorrt": basicvsrpp_tensorrt,
             "max_clip_size": config.max_clip_size,
             "temporal_overlap": config.temporal_overlap,
             "denoise": config.denoise_strength,

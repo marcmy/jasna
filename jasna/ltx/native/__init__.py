@@ -383,7 +383,8 @@ class NativeBlockForward:
             return self.block.forward(
                 linears, w["attn1.q_norm.weight"], w["attn1.k_norm.weight"], w["attn2.q_norm.weight"],
                 w["scale_shift_table"], x, cond.block_rows, *prompt, rope.cos, rope.sin,
-                policy.attention_key_tile(self._architecture, self.head_dim, x.shape[1]), skip_self_attention,
+                policy.attention_key_tile(self._architecture, self.head_dim, x.shape[1]),
+                policy.attention_key_tile(self._architecture, self.head_dim, prompt[0].shape[2]), skip_self_attention,
             )
 
 
@@ -395,6 +396,7 @@ def block_parameters(architecture: tuple[int, int] | str, heads: int) -> dict[st
     return {
         "heads": heads, "eps": T.EPS, "chunk_rows": T.CHUNK_ROWS,
         "cublas_int8": architecture in policy.CUBLAS_INT8_MM,
+        "int8_prompt_attention": policy.int8_cross_attention(architecture),
         "narrow_tile": list(tiles[0]), "wide_tile": list(tiles[1]), "small_tile": list(policy.SMALL_MM_TILE),
         "small_max_n": policy.SMALL_MM_MAX_N, "wide_k": policy.WIDE_K, "group_m": policy.GROUP_M,
         "stream_k_max_waves": policy.STREAM_K_MAX_WAVES,
@@ -441,7 +443,7 @@ def load(device: torch.device, block_specs: dict[str, tuple[torch.dtype, tuple[i
             policy.gpu_architecture(device), dims, fp4=block_quantization(block_specs) == "nvfp4"
         )
         return NativeBlockForward(_extension(), device, dims, manifest)
-    except (RuntimeError, OSError, subprocess.CalledProcessError) as error:
+    except (RuntimeError, OSError, ImportError, subprocess.CalledProcessError) as error:
         if is_frozen() and _prebuilt_extension() is not None:
             raise RuntimeError(f"The installed LTX native block does not load ({error}). Reinstall Jasna.") from error
         logger.warning("LTX native blocks failed to build or load; running %s: %s", torch_path, error)

@@ -36,7 +36,7 @@ $env:TEMP = 'Z:\Temp'
 | 选项 | 默认值 | 说明 |
 | ------ | ------- | ----- |
 | `--version` | — | 打印 Jasna 版本并退出。 |
-| `--update` | — | 下载 Jasna 新版本并退出。Jasna 关闭几秒后更新完成。只适用于新版本的上一个版本；否则会显示完整版本的下载页面。 |
+| `--update` | — | 如果支持直接更新，Jasna 关闭后会安装更新。否则显示完整版本的下载地址。 |
 | `--input` | — | 视频、图片或文件夹。 |
 | `--output` | — | 输出文件；当 `--input` 是文件夹时为输出文件夹。设为 `-` 时把视频交给另一个程序，见[交给其他编码器](#交给其他编码器)。 |
 | `--output-pattern` | `{original}_out` | 文件夹任务中每个输出的名称；`{original}` 是输入文件名。 |
@@ -50,23 +50,23 @@ $env:TEMP = 'Z:\Temp'
 
 | 选项 | 默认值 | 说明 |
 | ------ | ------- | ----- |
-| `--restoration-model-name` | `basicvsrpp` | 视频修复模型：`basicvsrpp`（快）、`ltx-basic`（基础画质 LTX：比 `ltx` 快约 1.7 倍，画面稍柔和）、`ltx`（标准画质 LTX：细节更多，慢很多；推荐）、`ltx-4step`（良好画质：细节比 `ltx` 稍多，慢约 1.5 倍）、`ltx-8step`（高画质：细节比 `ltx` 更多，慢约 2.5 倍）、`ltx-undistilled`（顶级画质：稍好，比 `ltx` 慢约 5 倍）或 `none`（不修复马赛克，只改善整个视频，见[不使用修复模型](models.md#不使用修复模型)）。见[选择模型](models.md#修复模型)。 |
+| `--restoration-model-name` | `basicvsrpp` | 视频修复模型：`basicvsrpp`（快）、`ltx`（标准画质 LTX：细节更多，慢很多；推荐）、`ltx-4step`（良好画质：细节比 `ltx` 稍多，慢约 1.5 倍）或 `none`（不修复马赛克，只改善整个视频，见[不使用修复模型](models.md#不使用修复模型)）。旧的 v1 LTX 模型：`ltx-basic`（基础画质 v1：比 `ltx` 快约 1.7 倍，画面更柔和）、`ltx-v1`（标准画质 v1）、`ltx-4step-v1`（良好画质 v1）、`ltx-8step`（高画质 v1：比 `ltx` 慢约 2.5 倍）和 `ltx-undistilled`（顶级画质 v1：慢约 5 倍）。大多数视频用 `ltx` 和 `ltx-4step` 效果更好。见[选择模型](models.md#修复模型)。 |
 | `--restoration-model-path` | `model_weights/lada_mosaic_restoration_model_generic_v1.2.pth`，LTX 为 `model_weights/ltx-restore` | 修复模型权重（LTX 为文件夹）。 |
-| `--ltx-fast` / `--no-ltx-fast` | 关闭 | LTX：快约 1.4 倍，细节略少。仅限 RTX 50 系列；其他 GPU 会报错停止。 |
-| `--ltx-previous-models` / `--no-ltx-previous-models` | 关闭 | LTX：`ltx` 和 `ltx-4step` 改用 Jasna 0.12 的模型，适合更喜欢以前效果的人。其他模型不变。 |
-| `--ltx-large-canvas` / `--no-ltx-large-canvas` | 关闭 | LTX：大马赛克细节更多。大多数视频都有大马赛克，整个视频可能慢到约 3 倍。需要约 9 GB 空闲显存，12 GB 显卡也能用；不够时，这些马赛克按普通方式修复。 |
+| `--ltx-fast` / `--no-ltx-fast` | 关闭 | 加快 LTX 步骤，细节略少。适用于 RTX 50 系列和 DGX Spark。 |
+| `--ltx-large-canvas` / `--no-ltx-large-canvas` | 关闭 | LTX：大马赛克细节更多。大多数视频都有大马赛克，整个视频可能慢到约 3 倍。所需显存见 [LTX 选项](models.md#ltx-选项)。 |
 | `--ltx-overlap` | `17` | LTX：LTX 修复的各段之间共享的帧数（`17`、`25`、`33`、`41` 或 `49`）。马赛克持续超过 4 秒时，越少越快；`33` 是重叠更多的旧模式。 |
 | `--ltx-vae-encoder` | `auto` | LTX：LTX 读取视频的方式：`full`（最清晰、最慢）、`half`（更快）或 `max`（最快，画面稍柔和）。`auto`：`ltx-basic` 用 `half`，其他用 `full`。与应用里的 **LTX 编码器**相同。 |
 | `--ltx-vae-decoder` | `auto` | LTX：LTX 把结果转回视频的方式：`full`、`half` 或 `max`，同上。`auto`：`ltx-basic` 用 `max`，其他用 `full`。与应用里的 **LTX 解码器**相同。 |
 | `--ltx-seed` | `20260923` | LTX：换一个种子，结果会略有不同；同一个种子会重复同样的结果。 |
 | `--ltx-trial` / `--no-ltx-trial` | 关闭 | LTX：不需要模型和许可证即可测试速度。视频不会被修复。 |
-| `--ltx-auto-split` | 关闭 | LTX：大马赛克（达到视频高度的这个百分比，例如 `10`）用 LTX，较小的用 BasicVSR++。`--denoise` 作用于小马赛克。见[LTX 选项](models.md#ltx-选项)。 |
+| `--ltx-auto-split` | `9` | LTX：大马赛克（达到视频高度的这个百分比，高度最多按 1080 像素计算）用 LTX，较小的用 BasicVSR++。`0` 表示全部用 LTX。`--denoise` 作用于小马赛克。见[LTX 选项](models.md#ltx-选项)。 |
 | `--compile-basicvsrpp` / `--no-compile-basicvsrpp` | 开启 | 为你的 GPU 准备 BasicVSR++：快约 3 倍，几乎不多占显存。首次运行需要 15–60 分钟。仅限 NVIDIA。见[调优](tuning.md)。 |
 | `--max-clip-size` | `90` | 一起修复的帧数。越大越稳定、越快，但占用更多显存。在显存允许的范围内用最大的值。 |
-| `--temporal-overlap` | `8` | 相邻片段共享的帧数，用于隐藏拼接处的闪烁。`8`–`20` 效果好；必须小于 `--max-clip-size` 的一半。 |
+| `--temporal-overlap` | `8` | 相邻片段共享的帧数，用于隐藏拼接处的闪烁。`8`–`20` 效果好；必须小于 `--max-clip-size` 的一半。仅用于 BasicVSR++。 |
 | `--denoise` | `none` | 去除修复区域中的噪点：`low`、`medium`、`high`。 |
 
-`--ltx-*` 选项需要 `--restoration-model-name ltx-basic`、`ltx`、`ltx-4step`、`ltx-8step` 或 `ltx-undistilled`。
+`--ltx-*` 选项需要 LTX 模型：`--restoration-model-name ltx-basic`、`ltx`、`ltx-v1`、`ltx-4step`、
+`ltx-4step-v1`、`ltx-8step` 或 `ltx-undistilled`。
 `--no-compile-basicvsrpp` 只能与 `basicvsrpp` 或 `--ltx-auto-split` 一起使用。
 
 ## 检测
@@ -104,7 +104,7 @@ jasna --input video.mp4 --scan-output video.scan.json
 | 选项 | 默认值 | 说明 |
 | ------ | ------- | ----- |
 | `--secondary-restoration` | `none` | `unet-4x`（NVIDIA 或 AMD）、`tvai` 或 `rtx-super-res`（NVIDIA）。见[模型](models.md)。 |
-| `--rtx-scale` | `4` | RTX Super Res 放大倍数（`2` 或 `4`）。LTX 始终使用 `2`。 |
+| `--rtx-scale` | `4` | RTX Super Res 放大倍数（`2` 或 `4`）。仅用于 BasicVSR++：LTX 始终使用 `2`。 |
 | `--rtx-quality` | `high` | `low`、`medium`、`high`、`ultra`。 |
 | `--rtx-denoise` | `medium` | `none`、`low`、`medium`、`high`、`ultra`。 |
 | `--rtx-deblur` | `none` | `none`、`low`、`medium`、`high`、`ultra`。 |
@@ -150,7 +150,7 @@ jasna --input video.mp4 --scan-output video.scan.json
 
 ## 继续任务
 
-按 Ctrl+C、出错或关闭应用后，重新运行同一命令，LTX 任务或带 `--segments` 的任务即可从已保存的进度继续。
+重新运行同一命令可从保存的进度继续。LTX 和大多数区间任务支持续跑。
 见[暂停与继续](models.md#暂停与继续)。
 
 ## 编码
@@ -161,13 +161,14 @@ jasna --input video.mp4 --scan-output video.scan.json
 | `--video-encoder` | `gpu` | `gpu` 用显卡编码，显卡无法编码该编解码器时改用 CPU。`cpu` 始终用 CPU：较慢，但任何电脑都能用。见[视频编码器](advanced_processing.md#视频编码器)。 |
 | `--cq` | 根据 GPU/编解码器 | 视频质量。越低质量越好、文件越大。NVIDIA 默认值：H.264 25、HEVC 28、AV1 35；AMD 默认值：H.264 24、HEVC 25、AV1 16；CPU 编码器：H.264 20、HEVC 22、AV1 30。 |
 | `--encoder-settings` | — | JSON 对象或逗号分隔的高级 `key=value` 设置，例如 `{"rc-lookahead":32}` 或 `rc-lookahead=32,bf=4`。见下文。 |
+| `--split-encode` | 关闭 | 在有 2 或 3 个视频编码器的 NVIDIA 显卡上（例如 RTX 4090 和 5090），把每一帧分给它们同时编码。8K 等超大视频快很多，但同样文件大小下画质略低。仅用于 NVIDIA 的 HEVC 或 AV1，其他编码器会忽略它。也可在应用的**输出**标签页中设置**分割编码**（**专家**视图）。见[分割编码](advanced_processing.md#分割编码)。 |
 | `--lut` | — | `.cube` 色彩 LUT（1D 或 3D），在写入视频时应用。也可在应用的**输出**标签页中设置**色彩 LUT (.cube)**。 |
 | `--sharpen` | `0` | 编码前锐化画面，取值 `0`（关闭）到 `1`（最强）。与 ffmpeg 的 `cas` 滤镜一致，无需二次转码。见[高级处理](advanced_processing.md)。 |
 | `--deinterlace` | `off` | `fast` 在读取时去掉隔行视频的梳状条纹；`double` 还会把每一场变成一帧（动作更流畅，帧数翻倍，耗时约为两倍）；`off` 保留条纹。只处理隔行视频。隔行视频不能用 `--segments` 只修复部分区间。见[高级处理](advanced_processing.md#隔行视频)。 |
 | `--retarget-high-fps` | auto | 每两帧保留一帧，实现 60 → 30 FPS（以及 59.94 → 29.97）。`auto`：仅在使用 LTX 时；`on`：所有模型；`off`：保持原帧率。其他帧率不变；音频保持同步。使用 `--segments` 时，`auto` 保持原帧率，不能用 `on`。不能与 `--stream` 同时使用。 |
 | `--frame-generation` | `none` | `2x` 用 NVIDIA RTX Video Frame Generation 把帧率翻倍，画面更流畅。需要 RTX 40 系列或更新的显卡。音频和时长不变。不能与 `--stream` 或 `--segments` 同时使用。 |
 | `--fmp4` | 关闭 | `.mp4`/`.mov` 输出在生成过程中即可播放，任务中断后仍可播放。不能与 `--stream` 或 `--segments` 同时使用。见[高级处理](advanced_processing.md)。 |
-| `--segments` | — | 只修复一个视频中的这些区间，单位为秒或 `mm:ss`，例如 `10-25,01:10-01:30.5`。不能与 `--stream`、`--retarget-high-fps on`、`--fmp4`、`--frame-generation`、`--deinterlace double` 或 `--upscale` 同时使用，也不能用于图片或文件夹输入。见[区间](segments.md)。 |
+| `--segments` | — | 只修复一个视频中的这些区间，单位为秒或 `mm:ss`，例如 `10-25,01:10-01:30.5`。不能与 `--stream`、`--retarget-high-fps on`、`--fmp4`、`--frame-generation`、`--deinterlace double` 或 `--upscale` 同时使用，也不能用于图片或文件夹输入。`auto` 扫描视频或文件夹，跳过扫描未找到马赛克的视频。部分设置会改为修复整个视频。见[区间说明](segments.md)。 |
 | `--working-directory` | 输出目录 | 临时文件和保存进度的写入位置。见[区间](segments.md)。 |
 
 ### 选择编解码器
@@ -246,9 +247,11 @@ jasna --input in.mp4 --output out.mkv --cq 22 --encoder-settings "rc-lookahead=3
 
 | 编解码器 | 额外参数 |
 | ----- | ---------- |
-| `hevc` | `profile`（默认 `main10`；`main` 输出 8-bit 视频，适合老播放器和设备）、`tier` |
+| `hevc` | `profile`（默认 `main10`；`main` 输出 8-bit 视频，适合老播放器和设备）、`tier`、`split_encode_mode` |
 | `h264` | `profile`（`baseline`、`main`、`high` — 默认 `high`）、`coder`（`cabac`/`cavlc`） |
-| `av1` | `tier`、`tile-rows`、`tile-columns`（并行解码大分辨率画面） |
+| `av1` | `tier`、`tile-rows`、`tile-columns`（并行解码大分辨率画面）、`split_encode_mode` |
+
+`split_encode_mode`（`disabled`、`auto`、`forced`、`2`、`3`）把每一帧分给显卡的多个视频编码器；`--split-encode` 会设置为 `forced`。
 
 </details>
 
@@ -336,14 +339,14 @@ jasna --input in.mp4 --output - | ffmpeg -i - -i in.mp4 -map 0:v -map 1:a? -c:v 
 
 限制：只支持恒定帧率的视频，输入只能是一个视频文件，不能使用 `--segments`、
 `--stream`、`--fmp4`、`--codec`、`--video-encoder`、`--cq`、
-`--encoder-settings` 或 `--post-export-video-command`。LTX 的已保存进度以输入视频命名，放在当前文件夹，
+`--encoder-settings`、`--split-encode` 或 `--post-export-video-command`。LTX 的已保存进度以输入视频命名，放在当前文件夹，
 或 `--working-directory` 中。
 
 ## 流媒体
 
 | 选项 | 默认值 | 说明 |
 | ------ | ------- | ----- |
-| `--stream` | 关闭 | HLS 流媒体模式，不输出文件。见[流媒体](streaming.md)。 |
+| `--stream` | 关闭 | HLS 流媒体模式，不输出文件。始终用 GPU 编码器输出 H.264，需要固定帧率的视频。不能与 `--codec`、`--video-encoder`、`--cq` 或 `--encoder-settings` 一起使用。见[流媒体](streaming.md)。 |
 | `--stream-host` | `0.0.0.0` | 监听的地址。`0.0.0.0` 让同一网络中的其他设备也能打开播放器；`127.0.0.1` 只允许本机。 |
 | `--stream-port` | `8765` | HTTP 端口。 |
 | `--stream-segment-duration` | `4.0` | HLS 分段长度（秒）。 |
@@ -371,7 +374,7 @@ jasna --input folder_in --output folder_out --post-export-video-command "ffmpeg 
 | 选项 | 说明 |
 | ------ | ----- |
 | `--license-code CODE` | 激活后退出（同时指定 `--input` 时会继续处理）。有 TPM 2.0 芯片的电脑之后可离线使用；其他电脑在使用支持者模型时在线核验。也可以用 `JASNA_LICENSE_CODE`，这样许可证码不会出现在命令行里；Jasna 只在尚未激活的电脑上使用它。 |
-| `--online` | 与 `--license-code` 或 `JASNA_LICENSE_CODE` 一起使用：不离线使用，改为在线核验许可证。在租用或共用的电脑上使用，这样不会一直占用 3 个名额中的 1 个。 |
+| `--online` | 与 `--license-code` 或 `JASNA_LICENSE_CODE` 一起使用：不离线使用，改为在线核验许可证。在租用或共用的电脑上使用，这样不会一直占用许可证码的设备名额。 |
 | `--activation-status` | 显示 Jasna 是否已激活以及正在使用的设备及其 ID，然后退出。未激活时以 1 退出。 |
 
 ```bash
