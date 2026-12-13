@@ -16,6 +16,7 @@ from jasna.media.splice import (
     SmartRenderCompatibilityError,
     _analyze_packet_reordering,
     _clean_cut_keyframes,
+    _decode_order_cut_keyframes,
     _is_safe_random_access_packet,
     build_splice_plan,
     resolve_smart_encoder_settings,
@@ -34,7 +35,7 @@ def _metadata(codec: str = "h264", **overrides) -> VideoMetadata:
 
 
 def _index(points=(0, 60, 120), end=180) -> KeyframeIndex:
-    return KeyframeIndex(tuple(points), Fraction(1, 30), 0, end)
+    return KeyframeIndex(tuple(points), Fraction(1, 30), 0, end, random_access_pts=tuple(points))
 
 
 def test_plan_expands_to_keyframes_but_keeps_exact_effect_range() -> None:
@@ -156,6 +157,24 @@ def test_clean_cut_keyframes_split_the_stream_in_time(packet_pts: list[int], cle
     assert _clean_cut_keyframes(packet_pts, keyframe_positions) == clean
 
 
+@pytest.mark.parametrize(
+    ("packet_pts", "keyframe_positions", "cuts"),
+    [
+        ([0, 3, 1, 2, 4, 7, 5, 6], [0, 4], [(0, ()), (4, ())]),
+        # #951: the keyframe is stamped before a frame decoded ahead of it
+        ([0, 6, 1, 2, 4, 8, 7, 9], [0, 4], [(0, ()), (4, (6,))]),
+        ([0, 3, 1, 2, 4, 6, 4, 5], [0, 4], [(0, ()), (4, ())]),  # a frame decoded after it shares its stamp
+        ([0, 3, 1, 4, 2, 7, 5, 6], [0, 3], [(0, ())]),  # a frame decoded after it shows before it
+        ([0, 4, 1, 2, 4, 7, 5, 6], [0, 4], [(0, ()), (4, (4,))]),  # a frame decoded before it shares its stamp
+        ([0, 9, 1, 3, 5, 4, 8, 11, 10], [0, 3, 6], [(0, ()), (3, (9,))]),  # a frame two GOPs back shows after it
+    ],
+)
+def test_decode_order_cuts_keep_late_frames_of_the_gop_before_in_its_part(
+    packet_pts: list[int], keyframe_positions: list[int], cuts: list[tuple[int, tuple[int, ...]]]
+) -> None:
+    assert _decode_order_cut_keyframes(packet_pts, keyframe_positions) == cuts
+
+
 def test_smart_h264_settings_match_source_structure() -> None:
     index = KeyframeIndex(
         (0, 60, 120),
@@ -164,6 +183,7 @@ def test_smart_h264_settings_match_source_structure() -> None:
         180,
         max_b_frames=3,
         uses_b_references=False,
+        random_access_pts=(0, 60, 120),
     )
 
     settings = resolve_smart_encoder_settings(
@@ -194,6 +214,7 @@ def test_smart_h264_amf_settings_match_source_structure(
         180,
         max_b_frames=3,
         uses_b_references=uses_b_references,
+        random_access_pts=(0, 60, 120),
     )
 
     settings = resolve_smart_encoder_settings(
@@ -227,33 +248,6 @@ def test_smart_h264_amf_uses_amf_baseline_profile(source_profile: str) -> None:
     assert settings["profile"] == "constrained_baseline"
 
 
-@pytest.mark.parametrize(
-    ("vendor", "max_b_frames", "cap"),
-    [(AcceleratorVendor.AMD, 4, 3), (AcceleratorVendor.NVIDIA, 8, 4)],
-)
-def test_smart_h264_rejects_more_b_frames_than_the_encoder_accepts(vendor, max_b_frames, cap) -> None:
-    index = KeyframeIndex(
-        (0, 60, 120),
-        Fraction(1, 30),
-        0,
-        180,
-        max_b_frames=max_b_frames,
-        uses_b_references=True,
-    )
-
-    with pytest.raises(
-        SmartRenderCompatibilityError,
-        match=f"{vendor.value} H.264 smart rendering supports at most {cap} consecutive B-frames; source uses {max_b_frames}",
-    ):
-        resolve_smart_encoder_settings(
-            "h264",
-            _metadata("h264"),
-            index,
-            {},
-            vendor=vendor,
-        )
-
-
 @pytest.mark.parametrize("codec", ["hevc", "av1"])
 @pytest.mark.parametrize(
     "vendor",
@@ -272,17 +266,6 @@ def test_smart_settings_match_source_gop_for_other_codecs(
     )
 
     assert settings == {"cq": 22, "g": 60, "bf": 4}
-
-
-def test_smart_h264_settings_reject_unknown_source_profile() -> None:
-    with pytest.raises(SmartRenderCompatibilityError, match="H.264 profile"):
-        resolve_smart_encoder_settings(
-            "h264",
-            _metadata("h264", profile="Extended"),
-            _index(),
-            {},
-            vendor=AcceleratorVendor.NVIDIA,
-        )
 
 
 @pytest.mark.parametrize("codec", ["h264", "hevc", "av1"])
@@ -337,7 +320,7 @@ def test_validation_accepts_variable_frame_rate() -> None:
 
 def test_variable_frame_rate_gop_size_counts_frames_at_the_mean_rate() -> None:
     metadata = _metadata("hevc", video_fps=90.0, average_fps=24.0, video_fps_exact=Fraction(90))
-    index = KeyframeIndex((0, 2000, 4000), Fraction(1, 1000), 0, 6000)
+    index = KeyframeIndex((0, 2000, 4000), Fraction(1, 1000), 0, 6000, random_access_pts=(0, 2000, 4000))
 
     settings = resolve_smart_encoder_settings("hevc", metadata, index, {}, vendor=AcceleratorVendor.NVIDIA)
 

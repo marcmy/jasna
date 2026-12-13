@@ -15,12 +15,15 @@ import pytest
 import torch
 
 from jasna.engine_paths import default_restoration_model_path
-from jasna.ltx.model_files import bundle_present
+from jasna.ltx.model_files import missing_downloads
+from jasna.session_config import LTX_DEFAULT_MODEL
 
 VIDEO = os.environ.get("JASNA_LTX_TEST_VIDEO", "")
 
 pytestmark = pytest.mark.skipif(
-    not VIDEO or not torch.cuda.is_available() or not bundle_present(default_restoration_model_path("ltx")),
+    not VIDEO
+    or not torch.cuda.is_available()
+    or bool(missing_downloads(default_restoration_model_path("ltx"), LTX_DEFAULT_MODEL, fast=False)),
     reason="needs JASNA_LTX_TEST_VIDEO, an NVIDIA GPU and the LTX model",
 )
 
@@ -46,21 +49,33 @@ def _ranges() -> list[tuple[float, float]]:
     return [tuple(float(value) for value in part.split("-")) for part in spec.split(",")]
 
 
-def test_seed_preview_restores_a_range_exactly_like_a_segment_job(tmp_path) -> None:
+@pytest.mark.parametrize("profiled", [False, True])
+def test_seed_preview_restores_a_range_exactly_like_a_segment_job(tmp_path, monkeypatch, profiled) -> None:
     from jasna.gui.ltx_seed_preview import SeedRenderer
     from jasna.gui.models import AppSettings
     from jasna.gui.video_session import build_video_session, video_session_config
     from jasna.job_resume import ResumeJob
+    from jasna.accelerator import AcceleratorVendor
+    from jasna.ltx_job import LtxJob, ltx_segment_render
+    from jasna.ltx import speed
+    from jasna.media.encoder_options import resolve_encoder_options
     from jasna.media.probe import get_video_meta_data
     from jasna.media.splice import build_splice_plan, probe_keyframes
     from jasna.segments import SegmentRange, SegmentRestoration
     from jasna.session_factory import build_pipeline
+    from jasna.smart_render import span_frames
 
     video = Path(VIDEO)
     (first_start, first_end), (second_start, second_end) = _ranges()
     previewed = SegmentRange(first_start, first_end, SegmentRestoration("ltx", 1234))
     other = SegmentRange(second_start, second_end, SegmentRestoration("ltx", 99))
     settings = AppSettings()
+    profile = tmp_path / "profile.json"
+    monkeypatch.setattr(speed, "profile_path", lambda: profile)
+    if profiled:
+        rates = {f"{stage}/{unit}": 0.25 for stage in speed.TIMED_PASSES for unit in ("fixed", "window512", "window768")}
+        rates.update({"encode/frame": 0.001, "compose/crop": 0.001})
+        speed.save_rates(profile, speed.model_profile_key(torch.device("cuda"), settings, speed.SEGMENT_BUDGET), rates)
     metadata = get_video_meta_data(str(video))
     index = probe_keyframes(video, metadata)
 
@@ -85,7 +100,8 @@ def test_seed_preview_restores_a_range_exactly_like_a_segment_job(tmp_path) -> N
         plan = build_splice_plan((previewed, other), index, duration=metadata.duration)
         pipeline.resume = ResumeJob(config, video, tmp_path / "out.mkv", metadata, plan)
         pipeline.resume.prepare()
-        pipeline._open_ltx_runtime()
+        ltx = LtxJob(config, session, threading.Event(), (previewed, other))
+        ltx.open(resuming=lambda: False, encoder_bytes=lambda: 0)
         captures = []
 
         def opener(span):
@@ -93,17 +109,23 @@ def test_seed_preview_restores_a_range_exactly_like_a_segment_job(tmp_path) -> N
             captures.append(capture)
             return lambda: capture
 
-        pipeline._run_ltx_spans(
-            pipeline.ltx_segment_render(metadata),
+        ltx.restore_spans(
+            ltx_segment_render(
+                pipeline.ltx_video(),
+                metadata,
+                lambda: resolve_encoder_options(AcceleratorVendor.NVIDIA, "hevc", metadata, {}, smart_fragment=True),
+            ),
             metadata,
             index,
             [(span, segments, opener(span)) for span, segments in zip(plan.render_spans, plan.render_span_segments())],
             tmp_path,
             None,
+            decoded_frames=pipeline.decoded_frames,
+            frames=sum(span_frames(span, index, metadata) for span in plan.render_spans),
+            resume_dir=pipeline.resume.directory / "ltx",
         )
     finally:
-        if pipeline._ltx_runtime is not None:
-            pipeline._ltx_runtime.close()
+        ltx.close(keeps_worker=lambda: False)
         session.close()
 
     job = captures[0]

@@ -6,12 +6,13 @@ from __future__ import annotations
 
 import math
 import threading
-from collections.abc import Callable, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 
 import torch
 
-from jasna.accelerator import device_free_bytes
+from jasna.gpu_memory import gpu_refused_allocation, log_memory_decision, read_gpu_memory
 from jasna.ltx.compose import crop_to_canvas
 from jasna.ltx.inference import (
     PendingReply,
@@ -19,28 +20,99 @@ from jasna.ltx.inference import (
     vae_pixels,
 )
 from jasna.ltx.plan import TrackPlan
-from jasna.ltx.windows import Window
+from jasna.ltx.windows import Window, latent_frames, window_work
 from jasna.ltx.progress import StageBar
 from jasna.ltx.resume_files import LatentStore
-from jasna.ltx.spans import FrameSource, LtxSegment, check_cancel, segment_batches
+from jasna.ltx.spans import LtxSpan, check_cancel, segment_batches
+from jasna.memory_costs import ENCODE_GPU_RESERVE
+from jasna.models.ltx_vae.loader import encoder_has_a_graph_per_window_length
 from jasna.vr_projection import RegionProjector
 
 ENCODE_AHEAD = 2
-"""Filled windows an encode pass keeps encoding or queued while its frame loop fills the next
+"""Filled LTX windows an encode pass keeps encoding or queued while its frame loop fills the next
 ones; each keeps its pixels (~95 MB at 512 px) until it is encoded."""
+RESTORE_AHEAD = 8
+"""Filled BasicVSR++ windows an encode pass keeps restoring or queued the same way (~24 MB each)."""
 
 
-ENCODE_GPU_RESERVE_BYTES = 10 << 30
-"""VRAM an encode pass leaves free beside the window pixels it keeps on the GPU: the encoder's
-activations (up to ~5.7 GiB for a bf16 768 px window, an eager AMD one reserves up to ~8.3 GiB)."""
+EncodedFrames = Mapping[tuple[int, int], int]
+"""(canvas, window frames) -> the frames its windows are encoded at (``encoded_frames``)."""
+
+
+def shared_encoder_lengths(windows: Mapping[int, int], full_window_seconds: float, graph_seconds: float) -> dict[int, int]:
+    """For every window length in ``windows`` (length -> windows of one canvas) the length its
+    windows are encoded at: its own, or a longer one of them whose graph it shares. The encoder is
+    causal, so a window padded with its last frame gives the latent frames of its own encode (to
+    rounding); sharing costs the encode of the padding (``full_window_seconds`` per full window)
+    and saves ``graph_seconds``, the load of the graph it no longer needs
+    (``speed.encoder_graph_seconds``). Picks the lengths with the least of both; an unknown
+    encode speed (0) keeps every length."""
+    lengths = sorted(windows)
+    if full_window_seconds <= 0:
+        return {length: length for length in lengths}
+    # cheapest[i]: (seconds, the kept length before lengths[i]) with lengths[i] kept and all below it placed
+    cheapest: list[tuple[float, int | None]] = []
+    for kept, length in enumerate(lengths):
+        choices = [(graph_seconds + _padding_seconds(lengths[:kept], length, windows, full_window_seconds), None)]
+        for before in range(kept):
+            padding = _padding_seconds(lengths[before + 1 : kept], length, windows, full_window_seconds)
+            choices.append((cheapest[before][0] + graph_seconds + padding, before))
+        cheapest.append(min(choices, key=lambda choice: choice[0]))
+    encoded = {}
+    kept: int | None = len(lengths) - 1
+    while kept is not None:
+        before = cheapest[kept][1]
+        for length in lengths[(before + 1 if before is not None else 0) : kept + 1]:
+            encoded[length] = lengths[kept]
+        kept = before
+    return encoded
+
+
+def _padding_seconds(shorter: Sequence[int], length: int, windows: Mapping[int, int], full_window_seconds: float) -> float:
+    return full_window_seconds * sum(windows[short] * (window_work(length) - window_work(short)) for short in shorter)
+
+
+def encoded_frames(
+    plans: Sequence[TrackPlan], full_window_seconds: Callable[[int], float], graph_seconds: float
+) -> dict[tuple[int, int], int]:
+    """The frames every LTX window of ``plans`` is encoded at, by (canvas, window frames):
+    ``shared_encoder_lengths`` of each canvas, given its ``full_window_seconds(canvas)``."""
+    counts: dict[int, Counter[int]] = {}
+    for plan in plans:
+        if plan.restorer == "ltx":
+            for window in plan.windows:
+                counts.setdefault(window.canvas, Counter())[window.frames] += 1
+    return {
+        (canvas, length): shared
+        for canvas, windows in counts.items()
+        for length, shared in shared_encoder_lengths(windows, full_window_seconds(canvas), graph_seconds).items()
+    }
+
+
+def graph_sharing_window_seconds(device: torch.device, bar: StageBar) -> Callable[[int], float]:
+    """``full_window_seconds`` for ``encoded_frames``: the pass's profiled seconds per full window
+    where the encoder on ``device`` has a graph per window length, else 0: an eager encoder
+    loads nothing per length, so its windows keep their own."""
+    return bar.full_window_seconds if encoder_has_a_graph_per_window_length(device) else lambda canvas: 0.0
+
+
+def encoder_graphs(device: torch.device, encoded: EncodedFrames) -> set[tuple[int, int]]:
+    """The ``(canvas, frames)`` of the compiled graphs an encode pass at ``encoded`` runs; none
+    for an eager encoder."""
+    if not encoder_has_a_graph_per_window_length(device):
+        return set()
+    return {(canvas, frames) for (canvas, _), frames in encoded.items()}
 
 
 def encode_gpu_window_bytes(device: torch.device) -> int:
     """Bytes of window pixels an encode pass keeps on ``device``: what the GPU has free beyond
-    ``ENCODE_GPU_RESERVE_BYTES``, none on the CPU."""
+    ``ENCODE_GPU_RESERVE``, none on the CPU."""
     if device.type != "cuda":
         return 0
-    return max(0, device_free_bytes(device) - ENCODE_GPU_RESERVE_BYTES)
+    reading = read_gpu_memory(device)
+    held = max(0, reading.usable - ENCODE_GPU_RESERVE.bytes)
+    log_memory_decision("encode windows on gpu", held, **reading.figures(), reserve=ENCODE_GPU_RESERVE.bytes)
+    return held
 
 
 class _WindowBuffers:
@@ -53,6 +125,7 @@ class _WindowBuffers:
         self._device = device
         self._gpu_bytes_left = gpu_bytes
         self._free: dict[tuple[int, ...], list[torch.Tensor]] = {}
+        self._host: list[torch.Tensor] = []
 
     def take(self, frames: int, canvas: int) -> torch.Tensor:
         shape = (3, frames, canvas, canvas)
@@ -61,12 +134,28 @@ class _WindowBuffers:
             return free.pop()
         size = math.prod(shape)
         if size <= self._gpu_bytes_left:
-            self._gpu_bytes_left -= size
-            return torch.empty(shape, dtype=torch.uint8, device=self._device)
+            try:
+                pixels = torch.empty(shape, dtype=torch.uint8, device=self._device)
+            except RuntimeError as error:
+                if not gpu_refused_allocation(error):
+                    raise
+                self._gpu_bytes_left = 0
+                log_memory_decision("encode windows", "using RAM after GPU refusal", requested=size)
+            else:
+                self._gpu_bytes_left -= size
+                return pixels
+        for index, pixels in enumerate(self._host):
+            if pixels.shape == shape:
+                return self._host.pop(index)
         return torch.empty(shape, dtype=torch.uint8)
 
     def give_back(self, pixels: torch.Tensor) -> None:
-        self._free[tuple(pixels.shape)].append(pixels)
+        if pixels.is_cuda:
+            self._free[tuple(pixels.shape)].append(pixels)
+        else:
+            # Keep enough spares for the pipeline, not a set for every length and canvas.
+            self._host.append(pixels)
+            del self._host[:-ENCODE_AHEAD]
 
 
 def _copy_canvas(window_pixels: torch.Tensor, position: int, real_frames: int, canvas: torch.Tensor) -> None:
@@ -77,14 +166,16 @@ def _copy_canvas(window_pixels: torch.Tensor, position: int, real_frames: int, c
 
 class _WindowEncodes:
     """Encodes filled windows on a thread of its own (on CUDA on a stream of its own), so the frame
-    loop decodes and crops the next windows while the encoder runs; once ``ENCODE_AHEAD`` windows
+    loop decodes and crops the next windows while the encoder runs; once ``ENCODE_AHEAD`` LTX windows
     wait, ``submit`` first finishes the oldest. Pixels on the GPU are read once the frame loop's
-    stream has cropped them. A window's buffer goes back once its latent is in host memory; the
-    latent then goes to its store on a thread of its own, so the encoder never waits for the disk
+    stream has cropped them. A window whose buffer is longer than the window (``encoded_frames``)
+    keeps the latent frames of its own length. A window's buffer goes back once its latent is in
+    host memory; the latent then goes to its store on a thread of its own, so the encoder overlaps bounded writes to disk
     (each write ends with an fsync, ~30 ms on a hard disk). The worker's encoder gets each window's
     host copy from the encode thread while its latent comes back on a thread of its own, so the
     next window crosses the pipe while the worker encodes the last one. A BasicVSR++ window is
-    restored by ``basicvsrpp`` on the encode thread and its uint8 frames stored instead."""
+    restored by ``basicvsrpp`` and its uint8 frames stored instead, on a thread, stream and queue
+    (``RESTORE_AHEAD``) of their own: restores and encodes run side by side, neither waits for the other."""
 
     def __init__(
         self,
@@ -100,79 +191,102 @@ class _WindowEncodes:
         self._device = device
         self._bar = bar
         self._thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="LtxEncode")
+        self._restores = ThreadPoolExecutor(max_workers=1, thread_name_prefix="LtxRestore")
         self._receives = ThreadPoolExecutor(max_workers=1, thread_name_prefix="LtxEncodeReceive")
         self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="LtxLatentWrite")
         self._stream = torch.cuda.Stream(device) if device.type == "cuda" else None
-        self._queued: list[tuple[Future[None], Window, torch.Tensor, bool]] = []
+        self._restore_stream = torch.cuda.Stream(device) if device.type == "cuda" else None
+        self._encoding: list[tuple[Future[None], Window, torch.Tensor]] = []
+        self._restoring: list[tuple[Future[None], Window, torch.Tensor]] = []
         self._writes: list[Future[None]] = []
+        self._write_lock = threading.Lock()
+
+    def _save(self, store: LatentStore, window: Window, value: torch.Tensor) -> None:
+        # Both producers feed one disk thread. Slow storage must not queue a video's worth of crops.
+        with self._write_lock:
+            if len(self._writes) >= ENCODE_AHEAD:
+                self._writes.pop(0).result()
+            self._writes.append(self._writer.submit(store.put, window.index, value))
 
     def submit(self, store: LatentStore, window: Window, window_pixels: torch.Tensor, *, basicvsrpp: bool) -> None:
-        while len(self._queued) >= ENCODE_AHEAD:
-            self._finish_oldest()
+        queued, ahead = (self._restoring, RESTORE_AHEAD) if basicvsrpp else (self._encoding, ENCODE_AHEAD)
+        while len(queued) >= ahead:
+            self._finish_oldest(queued)
         cropped = None
         if window_pixels.is_cuda:
             cropped = torch.cuda.Event()
             cropped.record()
         if basicvsrpp:
-            encode = self._thread.submit(self._restore, store, window, window_pixels, cropped)
+            encode = self._restores.submit(self._restore, store, window, window_pixels, cropped)
         elif isinstance(self._encoder, WorkerEncoder):
             sent = self._thread.submit(self._send, window_pixels, cropped)
-            encode = self._receives.submit(self._receive, sent, store, window)
+            encode = self._receives.submit(self._receive, sent, store, window, window_pixels.shape[1])
         else:
             encode = self._thread.submit(self._encode, store, window, window_pixels, cropped)
-        self._queued.append((encode, window, window_pixels, basicvsrpp))
+        queued.append((encode, window, window_pixels))
 
-    def _cropped_pixels(self, window_pixels: torch.Tensor, cropped: torch.cuda.Event | None) -> torch.Tensor:
+    def _cropped_pixels(
+        self, window_pixels: torch.Tensor, cropped: torch.cuda.Event | None, stream: torch.cuda.Stream | None
+    ) -> torch.Tensor:
         if cropped is not None:
-            self._stream.wait_event(cropped)
-            window_pixels.record_stream(self._stream)
+            stream.wait_event(cropped)
+            window_pixels.record_stream(stream)
         return window_pixels
 
     def _encode(
         self, store: LatentStore, window: Window, window_pixels: torch.Tensor, cropped: torch.cuda.Event | None
     ) -> None:
-        with torch.cuda.stream(self._stream), self._bar.window(window.canvas, window.frames), torch.inference_mode():
-            pixels = vae_pixels(self._cropped_pixels(window_pixels, cropped), self._device).unsqueeze(0)
-            latent = self._encoder(pixels).cpu()
-        self._writes.append(self._writer.submit(store.put, window.index, latent))
+        with torch.cuda.stream(self._stream), self._bar.window(window.canvas, window_pixels.shape[1]), torch.inference_mode():
+            pixels = vae_pixels(self._cropped_pixels(window_pixels, cropped, self._stream), self._device).unsqueeze(0)
+            latent = _own_latent_frames(self._encoder(pixels), window, window_pixels.shape[1]).cpu()
+        self._save(store, window, latent)
 
     def _restore(
         self, store: LatentStore, window: Window, window_pixels: torch.Tensor, cropped: torch.cuda.Event | None
     ) -> None:
-        with torch.cuda.stream(self._stream), torch.inference_mode():
-            crops = self._cropped_pixels(window_pixels, cropped)[:, : window.real_frames].to(self._device)
+        with torch.cuda.stream(self._restore_stream), torch.inference_mode():
+            crops = self._cropped_pixels(window_pixels, cropped, self._restore_stream)[:, : window.real_frames].to(self._device)
             restored = self._basicvsrpp(crops.permute(1, 0, 2, 3)).cpu()
-        self._writes.append(self._writer.submit(store.put, window.index, restored))
+        self._save(store, window, restored)
 
     def _send(self, window_pixels: torch.Tensor, cropped: torch.cuda.Event | None) -> PendingReply:
         with torch.cuda.stream(self._stream):
-            pixels = self._cropped_pixels(window_pixels, cropped).unsqueeze(0).cpu()
+            pixels = self._cropped_pixels(window_pixels, cropped, self._stream).unsqueeze(0).cpu()
         return self._encoder.send(pixels)
 
-    def _receive(self, sent: Future[PendingReply], store: LatentStore, window: Window) -> None:
+    def _receive(self, sent: Future[PendingReply], store: LatentStore, window: Window, encoded: int) -> None:
         reply = sent.result()
-        with self._bar.window(window.canvas, window.frames):
+        with self._bar.window(window.canvas, encoded):
             (latent,) = reply.tensors()
-        self._writes.append(self._writer.submit(store.put, window.index, latent))
+        self._save(store, window, _own_latent_frames(latent, window, encoded))
 
-    def _finish_oldest(self) -> None:
-        future, window, window_pixels, basicvsrpp = self._queued.pop(0)
+    def _finish_oldest(self, queued: list[tuple[Future[None], Window, torch.Tensor]]) -> None:
+        future, window, window_pixels = queued.pop(0)
         future.result()
-        if not basicvsrpp:
+        if queued is self._encoding:
             self._bar.windows_done(window.canvas, window.work)
         self._buffers.give_back(window_pixels)
 
     def finish(self) -> None:
-        while self._queued:
-            self._finish_oldest()
+        for queued in (self._encoding, self._restoring):
+            while queued:
+                self._finish_oldest(queued)
         for write in self._writes:
             write.result()
+        self._writes.clear()
 
     def close(self) -> None:
         self._thread.shutdown(cancel_futures=True)
+        self._restores.shutdown(cancel_futures=True)
         # every window sent to the worker is read to its end: the replies behind it wait for that
         self._receives.shutdown()
         self._writer.shutdown()
+
+
+def _own_latent_frames(latent: torch.Tensor, window: Window, encoded: int) -> torch.Tensor:
+    """The latent ``[1, C, T, h, w]`` of ``window`` encoded at ``encoded`` frames, without the
+    latent frames of the padding beyond its own length."""
+    return latent if encoded == window.frames else latent[:, :, : latent_frames(window.frames)]
 
 
 class _SegmentEncoder:
@@ -183,7 +297,9 @@ class _SegmentEncoder:
         buffers: _WindowBuffers,
         encodes: _WindowEncodes,
         projector: RegionProjector | None,
+        encoded_frames: EncodedFrames,
     ) -> None:
+        self._encoded_frames = encoded_frames
         self._pending = iter(sorted((w for plan in plans for w in plan.windows), key=lambda w: w.start))
         self._basicvsrpp = {w.index for plan in plans if plan.restorer == "basicvsrpp" for w in plan.windows}
         self._upcoming = next(self._pending, None)
@@ -196,7 +312,9 @@ class _SegmentEncoder:
 
     def frame(self, frame: torch.Tensor) -> None:
         while self._upcoming is not None and self._upcoming.start == self._frame_idx:
-            self._active[self._upcoming.index] = (self._upcoming, self._buffers.take(self._upcoming.frames, self._upcoming.canvas))
+            window = self._upcoming
+            frames = window.frames if window.index in self._basicvsrpp else self._encoded_frames[(window.canvas, window.frames)]
+            self._active[window.index] = (window, self._buffers.take(frames, window.canvas))
             self._upcoming = next(self._pending, None)
         for index, (window, window_pixels) in list(self._active.items()):
             position = self._frame_idx - window.start
@@ -211,12 +329,9 @@ class _SegmentEncoder:
             raise RuntimeError("the video ended before every planned window was filled")
 
 
-def encode_span(
-    frames: FrameSource,
-    segments: Sequence[LtxSegment],
-    plans: Sequence[list[TrackPlan]],
+def encode_spans(
+    spans: Iterable[tuple[LtxSpan, Sequence[list[TrackPlan]], Sequence[LatentStore]]],
     encoder,
-    stores: Sequence[LatentStore],
     *,
     batch_size: int,
     device: torch.device,
@@ -224,21 +339,25 @@ def encode_span(
     cancel: threading.Event,
     projector: RegionProjector | None,
     basicvsrpp: Callable[[torch.Tensor], torch.Tensor] | None,
+    encoded_frames: EncodedFrames,
 ) -> None:
-    """VAE-encode every planned window's reference crops into its segment's store; a
-    BasicVSR++ track's windows are restored by ``basicvsrpp`` and stored there instead."""
+    """Share threads, streams and buffers across spans. Save each window's reference latent
+    at its planned encode length, or the restored crops for BasicVSR++ tracks."""
     buffers = _WindowBuffers(device, encode_gpu_window_bytes(device))
     encodes = _WindowEncodes(encoder, basicvsrpp, buffers, device, bar)
     try:
-        encoders = [_SegmentEncoder(p, store, buffers, encodes, projector) for p, store in zip(plans, stores)]
-        for owner, batch, _pts in segment_batches(frames(), segments, batch_size):
-            check_cancel(cancel)
-            bar.update(len(batch))
-            if owner is not None:
-                for frame in batch:
-                    encoders[owner].frame(frame)
-        encodes.finish()
-        for segment_encoder in encoders:
-            segment_encoder.finish()
+        for span, plans, stores in spans:
+            encoders = [
+                _SegmentEncoder(p, store, buffers, encodes, projector, encoded_frames) for p, store in zip(plans, stores)
+            ]
+            for owner, batch, _pts in segment_batches(span.frames(), span.segments, batch_size):
+                check_cancel(cancel)
+                bar.update(len(batch))
+                if owner is not None:
+                    for frame in batch:
+                        encoders[owner].frame(frame)
+            encodes.finish()
+            for segment_encoder in encoders:
+                segment_encoder.finish()
     finally:
         encodes.close()

@@ -6,10 +6,17 @@ from pathlib import Path
 
 import pytest
 import torch
+import torch.nn.functional as F
 from safetensors.torch import save_file
 
-from factories import ReadObserver
+from conftest import requires_gpu
+from factories import GPU_REFUSALS, ReadObserver, gpu_reading, illegal_memory_access
 from jasna.accelerator import KernelBackend
+from jasna.gpu_memory import MIB
+from jasna.ltx import vram_budget
+from jasna.ltx.camera import WINDOW_FRAMES
+from jasna.ltx.compose_pass import GPU_DECODE_AHEAD
+from jasna.memory_costs import DECODE_TILE_SAFETY, GIB, GPU_WINDOWS_MIN_FREE
 from jasna.models.ltx_vae import diffusion_tiling, load_video_encoder, loader, video_encoder
 from jasna.models.ltx_vae import transformer as T
 from jasna.models.ltx_vae.diffusion_video_decoder import DiffusionVideoDecoder
@@ -238,6 +245,41 @@ def test_load_video_encoder_before_sm80_runs_fp16_with_a_float32_tail(tmp_path, 
     assert encoder.conv_in.conv.weight.is_contiguous(memory_format=torch.channels_last_3d)
 
 
+def test_a_gpu_without_fast_fp16_encodes_in_fp32_chunks_as_a_whole_fp32_window(tmp_path, monkeypatch, eager_encoder):
+    torch.manual_seed(0)
+    path, source = _encoder_checkpoint(tmp_path)
+    reference = VideoEncoder(**encoder_kwargs(_vae_config(TINY_ENCODER_CONFIG, LTX25_DECODER_CONFIG))).eval()
+    reference.load_state_dict({k: v.bfloat16().float() for k, v in source.state_dict().items()})
+    monkeypatch.setattr(loader, "has_fast_fp16", lambda device: False)
+    monkeypatch.setattr(video_encoder, "compile_static", lambda fn, mode, device, dtype: fn)
+    pixels = torch.rand(1, 3, 41, 64, 96) * 2 - 1
+
+    encoder = load_video_encoder(path, torch.device("cpu"))
+    with torch.inference_mode():
+        latent, whole = encoder(pixels), reference(pixels)
+
+    assert all(p.dtype == torch.float32 for p in encoder.parameters())
+    assert encoder.conv_in.conv.weight.is_contiguous()
+    torch.testing.assert_close(latent.float(), whole.float(), atol=1e-6, rtol=2**-7)  # one bf16 rounding step
+
+
+@pytest.mark.parametrize(
+    ("device", "fast_fp16", "compiled", "expected"),
+    [
+        pytest.param("cuda", True, True, True, id="compiled whole-window encoder"),
+        pytest.param("cuda", False, True, False, id="fp32 chunks run eagerly"),
+        pytest.param("cuda", True, False, False, id="no compiler for the GPU"),
+        pytest.param("cpu", True, True, False, id="the CPU encodes eagerly"),
+    ],
+)
+def test_only_a_compiled_gpu_encoder_has_a_graph_per_window_length(monkeypatch, device, fast_fp16, compiled, expected):
+    monkeypatch.setattr(loader, "has_fast_fp16", lambda device: fast_fp16)
+    monkeypatch.setattr(loader, "half_dtype", lambda device: torch.bfloat16)
+    monkeypatch.setattr(loader, "compiles", lambda device, dtype: compiled)
+
+    assert loader.encoder_has_a_graph_per_window_length(torch.device(device)) is expected
+
+
 @pytest.mark.parametrize("triton", (True, False))
 def test_an_eager_amd_encoder_keeps_only_the_kitchen_head_channels_last(tmp_path, monkeypatch, eager_encoder, triton):
     path, _ = _encoder_checkpoint(tmp_path)
@@ -272,7 +314,7 @@ def _reserved_peak_of_a_larger_window_after_a_smaller_one(encoder: VideoEncoder)
     return torch.cuda.max_memory_reserved()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@requires_gpu
 def test_releasing_the_cache_between_stages_lowers_the_reserved_peak():
     torch.manual_seed(0)
     encoder = VideoEncoder(**encoder_kwargs(_vae_config(TINY_ENCODER_CONFIG, LTX25_DECODER_CONFIG))).cuda().bfloat16()
@@ -350,7 +392,7 @@ def test_every_triton_conv_launch_tiles_its_channels_exactly():
 
 
 @pytest.mark.parametrize("device", (
-    "cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU"))))
+    "cpu", pytest.param("cuda", marks=requires_gpu)))
 def test_kitchen_conv3d_matches_the_causal_conv_and_fuses_the_residual(device):
     pytest.importorskip("comfy_kitchen")
     torch.manual_seed(0)
@@ -401,6 +443,38 @@ def test_fp16_with_float32_tail_splits_at_the_fp16_safe_blocks():
     assert encoder.conv_in.conv.weight.dtype == torch.float16
     assert encoder.conv_out.conv.weight.dtype == torch.float32
     assert encoder.get_buffer("per_channel_statistics.std-of-means").dtype == torch.float32
+
+
+@pytest.mark.parametrize("frames", [8, 16, 40])
+def test_an_encode_in_chunks_gives_the_latents_of_a_whole_window_encode(frames):
+    torch.manual_seed(0)
+    encoder = VideoEncoder(**encoder_kwargs(_vae_config(TINY_ENCODER_CONFIG, LTX25_DECODER_CONFIG))).eval().double()
+    pixels = torch.rand(1, 3, 41, 64, 96, dtype=torch.float64) * 2 - 1
+    with torch.inference_mode():
+        whole = encoder(pixels)
+        encoder.encode_in_chunks(frames)
+        chunked = [encoder(pixels), encoder(pixels)]
+
+    assert all(torch.equal(latent, whole) for latent in chunked)
+
+
+@pytest.mark.parametrize("frames", [9, 25])
+def test_a_window_padded_with_its_last_frame_encodes_to_the_latent_frames_of_its_own_encode(frames):
+    torch.manual_seed(0)
+    encoder = VideoEncoder(**encoder_kwargs(_vae_config(TINY_ENCODER_CONFIG, LTX25_DECODER_CONFIG))).eval().double()
+    window = torch.rand(1, 3, frames, 64, 96, dtype=torch.float64) * 2 - 1
+    padded = torch.cat([window, window[:, :, -1:].expand(-1, -1, 41 - frames, -1, -1)], dim=2)
+    with torch.inference_mode():
+        own = encoder(window)
+        through_longer = encoder(padded)
+
+    assert torch.equal(through_longer[:, :, : own.shape[2]], own)
+
+
+def test_encode_chunks_must_line_up_with_the_latent_frames():
+    encoder = VideoEncoder(**encoder_kwargs(_vae_config(TINY_ENCODER_CONFIG, LTX25_DECODER_CONFIG)))
+    with pytest.raises(ValueError, match="latent frames"):
+        encoder.encode_in_chunks(12)
 
 
 def test_fp16_with_float32_tail_encodes_close_to_float32_and_returns_bf16():
@@ -514,36 +588,57 @@ def test_decoder_load_success_preserves_cpu_weights_and_clears_overlay_sources(t
     assert torch.count_nonzero(loaded[1]["weight"]).item() == 0
 
 
-def test_ltx25_tiling_needs_minimum_budget():
+def _ltx25_layout(decoder: DiffusionVideoDecoder, canvas: int, free_bytes: int) -> TileSizeConfig:
+    return decoder.recommended_tiling_config(height=canvas, width=canvas, num_frames=WINDOW_FRAMES, free_bytes=free_bytes)
+
+
+def test_ltx25_tiling_needs_minimum_budget(memory_records):
+    """Under the least budget no tile fits; the least budget gets the smallest tiles, a roomy one a single tile."""
     decoder = _meta_ltx25_decoder()
+    least = _least_budget_with_a_tile_plan(decoder, frames=WINDOW_FRAMES, height=512, width=512)
     with pytest.raises(ValueError, match="Cannot fit"):
-        decoder.recommended_tiling_config(height=512, width=512, num_frames=121, free_bytes=2_000_000_000)
-    config = decoder.recommended_tiling_config(height=512, width=512, num_frames=121, free_bytes=4_200_000_000)
-    assert config.frames == DimensionSizeConfig(tile_size=80, overlap=32)
-    assert config.height.overlap == config.width.overlap == 128
-    assert config.height.tile_size < 512 and config.width.tile_size < 512
-    roomy = decoder.recommended_tiling_config(height=512, width=512, num_frames=121, free_bytes=24 << 30)
-    assert (roomy.frames.tile_size, roomy.height.tile_size, roomy.width.tile_size) == (128, 512, 512)
+        _ltx25_layout(decoder, 512, least - 1)
+    assert _ltx25_layout(decoder, 512, least) == decoder.smallest_tiling_config()
+    roomy = _ltx25_layout(decoder, 512, 24 << 30)
+    assert (roomy.frames.tile_size >= WINDOW_FRAMES, roomy.height.tile_size, roomy.width.tile_size) == (True, 512, 512)
+    logged = memory_records("decode tiles")[-3:]
+    window = f"{WINDOW_FRAMES}x512x512"
+    assert [(dict(record.inputs)["window"], dict(record.inputs)["budget"]) for record in logged] == [
+        (window, (least - 1) // MIB * MIB), (window, least // MIB * MIB), (window, 24 << 30)
+    ]
+    assert logged[0].outcome == "none fits"
+    assert logged[2].outcome == f"1 x {roomy.frames.tile_size}x512x512 tiles"
 
 
 @pytest.mark.parametrize("canvas", [512, 768])
-def test_a_roomy_decode_budget_already_picks_the_layout_of_unlimited_memory(canvas):
-    from jasna.ltx.inference import GPU_WINDOWS_MIN_FREE_BYTES
-
+def test_the_threshold_for_holding_windows_on_the_gpu_leaves_a_one_tile_decode_beside_them(canvas):
+    """Decoded windows wait on the GPU only from ``GPU_WINDOWS_MIN_FREE`` of budget on; with every window decoded
+    ahead held there, a later decode still gets the single tile of unlimited memory, so no tile layout changes."""
     decoder = _meta_ltx25_decoder()
-    layout = lambda free_bytes: decoder.recommended_tiling_config(
-        height=canvas, width=canvas, num_frames=121, free_bytes=free_bytes
-    )
-    assert layout(GPU_WINDOWS_MIN_FREE_BYTES) == layout(1 << 50)
+    held = GPU_DECODE_AHEAD * 3 * WINDOW_FRAMES * canvas * canvas
+    beside_held = _ltx25_layout(decoder, canvas, GPU_WINDOWS_MIN_FREE.bytes - held)
+    assert beside_held == _ltx25_layout(decoder, canvas, 1 << 50)
+    assert (beside_held.height.tile_size, beside_held.width.tile_size) == (canvas, canvas)
+
+
+@pytest.mark.parametrize("canvas", [512, 768])
+def test_a_free_vram_decode_budget_never_rounds_a_fitting_reading_under_the_smallest_tiles(monkeypatch, canvas):
+    least = _least_budget_with_a_tile_plan(_meta_ltx25_decoder(), frames=WINDOW_FRAMES, height=canvas, width=canvas)
+    free = {"now": 0}
+    monkeypatch.setattr(vram_budget, "read_gpu_memory", lambda device: gpu_reading(free["now"]))
+    budget = vram_budget.free_vram_budget(torch.device("cuda"))
+
+    def budget_at(reading):
+        free["now"] = reading
+        return budget(canvas)
+
+    assert min(budget_at(reading) for reading in range(least, least + (3 << 30), 61 * MIB + 1)) >= least
 
 
 def test_ltx25_tiling_fits_when_free_bytes_already_excludes_the_resident_decoder():
-    decoder = _meta_ltx25_decoder()
-    rtx_3070_ti_free_after_decoder_load = 3_465_125_888
-    config = decoder.recommended_tiling_config(
-        height=512, width=512, num_frames=121, free_bytes=rtx_3070_ti_free_after_decoder_load
-    )
-    assert (config.frames.tile_size, config.height.tile_size, config.width.tile_size) == (64, 256, 256)
+    """An 8 GB card's free VRAM once the decoder loaded (RTX 3070 Ti) decodes a 512 px window in full-size tiles."""
+    config = _ltx25_layout(_meta_ltx25_decoder(), 512, 3_465_125_888)
+    assert (config.height.tile_size, config.width.tile_size) == (512, 512)
 
 
 def test_ltx25_tile_schedule_masks_partition_unity():
@@ -658,16 +753,18 @@ def test_decode_latent_computes_in_the_decoder_dtype_and_returns_the_latent_dtyp
                         lambda latent, tiling, generator: seen.append(latent.dtype) or tiled_decode(latent, tiling, generator))
     latent = torch.randn(1, 8, 3, 3, 4).bfloat16()
 
-    video = loader.decode_latent(decoder, latent, 4 << 30, torch.Generator().manual_seed(1))
-    reference = loader.decode_latent(decoder, latent.float(), 4 << 30, torch.Generator().manual_seed(1))
+    video = loader.decode_latent(decoder, latent, 4 << 30, torch.Generator().manual_seed(1), limit_cache=False)
+    reference = loader.decode_latent(decoder, latent.float(), 4 << 30, torch.Generator().manual_seed(1), limit_cache=False)
 
     assert seen == [torch.float32, torch.float32]
     assert video.dtype == torch.bfloat16
     assert torch.equal(video, reference.bfloat16())
 
 
-def _refuse_tiled_decodes(monkeypatch, decoder: DiffusionVideoDecoder, refusals: int) -> None:
-    """The first ``refusals`` decodes draw noise and then run out of GPU memory, as a real one can mid-way."""
+def _refuse_tiled_decodes(monkeypatch, decoder: DiffusionVideoDecoder, refusals: int,
+                          failure=GPU_REFUSALS["allocator"]) -> None:
+    """The first ``refusals`` decodes draw noise and then fail with ``failure()``, as a GPU that runs out of memory
+    can mid-way."""
     tiled_decode = decoder.tiled_decode
     left = [refusals]
 
@@ -675,29 +772,116 @@ def _refuse_tiled_decodes(monkeypatch, decoder: DiffusionVideoDecoder, refusals:
         if left[0]:
             left[0] -= 1
             torch.randn(4, generator=generator)
-            raise torch.OutOfMemoryError("CUDA out of memory")
+            raise failure()
         return tiled_decode(latent, tiling, generator)
 
     monkeypatch.setattr(decoder, "tiled_decode", refusing)
 
 
-def test_a_decode_the_gpu_refuses_runs_again_with_a_smaller_budget_and_the_same_noise(monkeypatch):
+@pytest.mark.parametrize("refusal", GPU_REFUSALS.values(), ids=GPU_REFUSALS.keys())
+def test_a_decode_the_gpu_refuses_runs_again_with_a_smaller_budget_and_the_same_noise(monkeypatch, refusal):
     decoder = _tiny_decoder()
     latent = torch.randn(1, 8, 3, 3, 4)
-    reference = loader.decode_latent(decoder, latent, 8 << 30, torch.Generator().manual_seed(1))
-    _refuse_tiled_decodes(monkeypatch, decoder, refusals=1)
+    reference = loader.decode_latent(decoder, latent, 8 << 30, torch.Generator().manual_seed(1), limit_cache=False)
+    _refuse_tiled_decodes(monkeypatch, decoder, refusals=1, failure=refusal)
 
-    video = loader.decode_latent(decoder, latent, 8 << 30, torch.Generator().manual_seed(1))
+    video = loader.decode_latent(decoder, latent, 8 << 30, torch.Generator().manual_seed(1), limit_cache=False)
 
     assert torch.equal(video, reference)
 
 
-def test_a_decode_refused_down_to_the_smallest_tile_raises_out_of_memory(monkeypatch):
+def test_a_gpu_fault_during_a_decode_is_raised_without_decoding_again(monkeypatch):
+    decoder = _tiny_decoder()
+    _refuse_tiled_decodes(monkeypatch, decoder, refusals=1, failure=illegal_memory_access)
+
+    with pytest.raises(torch.AcceleratorError, match="illegal memory access"):
+        loader.decode_latent(decoder, torch.randn(1, 8, 3, 3, 4), 8 << 30, torch.Generator().manual_seed(1), limit_cache=False)
+
+
+def test_a_refused_decode_leaves_the_decoders_later_windows_a_smaller_budget(monkeypatch):
+    decoder = _tiny_decoder()
+    budgets = []
+    choose = loader._decode_tiling
+    monkeypatch.setattr(loader, "_decode_tiling", lambda d, pixels, free: budgets.append(free) or choose(d, pixels, free))
+    _refuse_tiled_decodes(monkeypatch, decoder, refusals=1)
+    latent = torch.randn(1, 8, 3, 3, 4)
+
+    for _ in range(2):
+        loader.decode_latent(decoder, latent, 8 << 30, torch.Generator().manual_seed(1), limit_cache=False)
+
+    first, retried, later = budgets
+    assert retried < first == 8 << 30 and later == retried
+
+
+@pytest.mark.parametrize("free_bytes", (8 << 30, 1 << 30), ids=("roomy", "no_tile_fits"))
+def test_a_decode_refused_down_to_the_smallest_tile_raises_out_of_memory(monkeypatch, free_bytes):
     decoder = _tiny_decoder()
     _refuse_tiled_decodes(monkeypatch, decoder, refusals=100)
 
     with pytest.raises(torch.OutOfMemoryError):
-        loader.decode_latent(decoder, torch.randn(1, 8, 3, 3, 4), 8 << 30, torch.Generator().manual_seed(1))
+        loader.decode_latent(decoder, torch.randn(1, 8, 3, 3, 4), free_bytes, torch.Generator().manual_seed(1), limit_cache=False)
+
+
+@requires_gpu
+@pytest.mark.parametrize(("limit_cache", "over_budget", "capped"), [
+    (True, False, True), (True, True, False), (False, False, False),
+], ids=("beside_another_process", "no_tile_fits", "in_this_process"))
+def test_a_decode_caches_at_most_its_budget_less_the_safety_beside_another_process(
+    monkeypatch, limit_cache, over_budget, capped
+):
+    """A decode that frees a block and then needs a slightly bigger one grows the cache past both, unless
+    it is held to the budget less ``DECODE_TILE_SAFETY``; a window no tile fits keeps the whole GPU (#973)."""
+    device = torch.device("cuda:0")
+    decoder = _tiny_decoder()
+    free_bytes = DECODE_TILE_SAFETY.bytes if over_budget else DECODE_TILE_SAFETY.bytes + GIB
+
+    def fragmenting_decode(decoder, latent, pixels, tiling, generator):
+        torch.empty(600 << 20, dtype=torch.uint8, device=device)
+        torch.empty(700 << 20, dtype=torch.uint8, device=device)
+        return torch.zeros(1, 3, *pixels)
+
+    monkeypatch.setattr(loader, "_decode_in_tiles", fragmenting_decode)
+    torch.empty(1, device=device)
+    torch.cuda.empty_cache()
+    reserved = torch.cuda.memory_reserved(device)
+    torch.cuda.reset_peak_memory_stats(device)
+
+    loader.decode_latent(decoder, torch.randn(1, 8, 3, 3, 4, device=device), free_bytes, None, limit_cache=limit_cache)
+
+    assert (torch.cuda.max_memory_reserved(device) - reserved <= GIB) == capped
+    torch.empty(3 * GIB, dtype=torch.uint8, device=device)
+
+
+def _least_budget_with_a_tile_plan(decoder: DiffusionVideoDecoder, frames: int, height: int, width: int) -> int:
+    low, high = 0, 8 << 30
+    while high - low > 1:
+        middle = (low + high) // 2
+        try:
+            decoder.recommended_tiling_config(height=height, width=width, num_frames=frames, free_bytes=middle)
+            high = middle
+        except ValueError:
+            low = middle
+    return high
+
+
+def test_a_budget_no_tile_fits_decodes_in_the_smallest_tiles_and_warns_once(monkeypatch, caplog):
+    decoder = _tiny_decoder()
+    monkeypatch.setattr(loader, "_over_budget_layouts", set())
+    latent = torch.randn(1, 8, 3, 3, 4)
+    least_budget = _least_budget_with_a_tile_plan(decoder, frames=17, height=96, width=128)
+    reference = loader.decode_latent(decoder, latent, least_budget, torch.Generator().manual_seed(1), limit_cache=False)
+
+    with caplog.at_level("WARNING", logger=loader.__name__):
+        videos = [loader.decode_latent(decoder, latent, 1 << 30, torch.Generator().manual_seed(1), limit_cache=False) for _ in range(2)]
+
+    assert decoder.recommended_tiling_config(
+        height=96, width=128, num_frames=17, free_bytes=least_budget
+    ) == decoder.smallest_tiling_config()
+    assert all(torch.equal(video, reference) for video in videos)
+    assert [r.getMessage() for r in caplog.records] == [
+        "Not enough free GPU memory to decode 17 frames x 96x128 px with LTX; decoding in the smallest tiles "
+        "(16 frames x 64x64 px), which can be much slower"
+    ]
 
 
 @pytest.mark.parametrize("stage", ("encoder", "decoder"))
@@ -765,7 +949,7 @@ def test_decode_latent_frees_activations_left_in_reference_cycles(monkeypatch):
     gc.collect()
     gc.disable()
     try:
-        loader.decode_latent(decoder, torch.randn(1, 8, 3, 3, 4), 4 << 30, torch.Generator().manual_seed(1))
+        loader.decode_latent(decoder, torch.randn(1, 8, 3, 3, 4), 4 << 30, torch.Generator().manual_seed(1), limit_cache=False)
         assert left_behind[0]() is None
     finally:
         gc.enable()
@@ -832,9 +1016,9 @@ def test_decode_latent_logs_and_collects_compile_garbage_only_on_a_layouts_first
 
     with caplog.at_level("INFO", logger=loader.__name__):
         for _ in range(3):
-            loader.decode_latent(decoder, torch.randn(1, 8, 3, 3, 4), 4 << 30, torch.Generator().manual_seed(1))
+            loader.decode_latent(decoder, torch.randn(1, 8, 3, 3, 4), 4 << 30, torch.Generator().manual_seed(1), limit_cache=False)
         assert len(collections) == 1
-        loader.decode_latent(decoder, torch.randn(1, 8, 3, 4, 4), 4 << 30, torch.Generator().manual_seed(1))
+        loader.decode_latent(decoder, torch.randn(1, 8, 3, 4, 4), 4 << 30, torch.Generator().manual_seed(1), limit_cache=False)
 
     assert len(collections) == 2
     assert [r.getMessage() for r in caplog.records] == [
@@ -896,3 +1080,38 @@ def test_abs_rope_rotates_each_pair_by_its_axis_position(compiling, monkeypatch)
     expected = torch.view_as_real(pairs * torch.polar(torch.ones_like(angles), angles)[:, :, :, None]).reshape(x.shape)
 
     torch.testing.assert_close(T.apply_abs_rope_slab(x, attn, w_pos), expected)
+
+
+def test_cublas_fp16_sums_restore_the_previous_setting_after_an_error():
+    matmul = torch.backends.cuda.matmul
+    assert matmul.allow_fp16_accumulation is False
+    with pytest.raises(RuntimeError, match="decode failed"), loader.cublas_fp16_sums(True):
+        assert matmul.allow_fp16_accumulation is True
+        raise RuntimeError("decode failed")
+    assert matmul.allow_fp16_accumulation is False
+
+
+def _linear(x, w):
+    return F.linear(x, w)
+
+
+def _mm_into_buffer(x, w):
+    out = torch.empty(x.shape[0], w.shape[0], dtype=x.dtype)
+    torch.mm(x, w.t(), out=out)
+    return out
+
+
+def _fp16_operands() -> tuple[torch.Tensor, torch.Tensor]:
+    generator = torch.Generator().manual_seed(0)
+    return tuple((torch.randn(rows, 256, generator=generator) * 8).half() for rows in (64, 128))
+
+
+@pytest.mark.parametrize("op", [_linear, _mm_into_buffer])
+def test_fp32_math_computes_fp16_products_in_fp32_and_keeps_fp16_results(op):
+    x, w = _fp16_operands()
+
+    with loader.fp32_math(True):
+        result = op(x, w)
+
+    assert result.dtype == torch.float16
+    assert torch.equal(result, op(x.float(), w.float()).half())

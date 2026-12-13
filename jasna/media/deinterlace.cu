@@ -2,7 +2,7 @@
 
 // bwdif deinterlacing of one NV12/P010 frame: keeps one field and rebuilds the other.
 //
-// Port of FFmpeg's bwdif filter (LGPL-2.1-or-later, Thomas Mundt), bit-exact with FFmpeg 8.1.3's
+// Port of FFmpeg's bwdif filter (LGPL-2.1-or-later, Thomas Mundt), bit-exact with
 // `bwdif=mode=send_frame:deint=all` and `mode=send_field`; jasna/media/deinterlace.py holds the
 // Torch reference. The first frame passes itself as `prev`, the last one as `next`.
 // A frame is the luma plane followed by the interleaved chroma plane, both `stride` samples
@@ -40,7 +40,7 @@ __device__ __forceinline__ void deinterlace_sample(
     const int h = chroma ? luma_height / 2 : luma_height;
     const int y = frame_row - base;
     const int at = frame_row * stride + col;
-    if (((y ^ kept_parity) & 1) == 0) {
+    if (h < 2 || ((y ^ kept_parity) & 1) == 0) {
         dst[at] = cur[at];
         return;
     }
@@ -53,7 +53,7 @@ __device__ __forceinline__ void deinterlace_sample(
     };
     const int last = h - 1;
     const int m1 = y > 0 ? y - 1 : y + 1;
-    const int p1 = y + 1 < h ? y + 1 : y - 1;
+    const int p1 = y < last ? y + 1 : y - 1;
     const int m2 = max(y - 2, 0), p2 = min(y + 2, last);
     const int m3 = max(y - 3, 0), p3 = min(y + 3, last);
 
@@ -61,9 +61,8 @@ __device__ __forceinline__ void deinterlace_sample(
     const int e = load(cur, p1);
     int value;
     if (intra) {
-        // Every row of the first and last field, as FFmpeg 8.1.3 does.
-        const int intra_m3 = min(y > 2 ? y - 3 : y + 1, last);
-        const int intra_p3 = max(y + 3 < h ? y + 3 : y - 1, 0);
+        const int intra_m3 = y >= 3 ? y - 3 : p1;
+        const int intra_p3 = y + 3 < h ? y + 3 : m1;
         value = (kCoefSp0 * (c + e) - kCoefSp1 * (load(cur, intra_m3) + load(cur, intra_p3))) >> 13;
         value = min(max(value, 0), Peak);
     } else {

@@ -7,18 +7,31 @@ from pathlib import Path
 
 import pytest
 
-from jasna.gui.engine_preflight import run_engine_preflight
-from jasna.gui.models import AppSettings
+from factories import write_dated_source
+from jasna.gui import engine_preflight
+from jasna.locales import TRANSLATIONS
+from jasna.gui.models import AppSettings, JobItem
+from jasna.mosaic.detection_registry import detection_model_weights_path
+from jasna.segments import SegmentRange, SegmentRestoration
+from jasna.session_config import DEFAULT_DETECTION_MODEL_NAME
 
 
 @pytest.fixture(autouse=True)
-def _nvidia_preflight_in_an_empty_model_folder(monkeypatch, tmp_path, cuda_capability):
+def _nvidia_preflight_in_an_empty_model_folder(monkeypatch, tmp_path, cuda_capability, cuda_total_memory):
     import torch
 
     cuda_capability((8, 9))
+    cuda_total_memory(24 << 30)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.chdir(tmp_path)
     (tmp_path / "model_weights").mkdir()
+    for name in (DEFAULT_DETECTION_MODEL_NAME, "rfdetr-v5", "lada-yolo-v4"):
+        detection_model_weights_path(name).touch()
+
+
+def run_engine_preflight(settings: AppSettings, *jobs: JobItem):
+    """The preflight of ``jobs``, by default one video job over the whole video."""
+    return engine_preflight.run_engine_preflight(settings, jobs or (JobItem(path=Path("in.mp4")),))
 
 
 def _touch(path: Path) -> None:
@@ -97,6 +110,17 @@ def test_preflight_basicvsrpp_missing_then_found() -> None:
     assert basic_req2.exists
 
 
+@pytest.mark.parametrize(("total_memory", "fp16"), [((4 << 30) - 1, True), (24 << 30, False)], ids=["under-4-gib", "fp32"])
+def test_preflight_needs_no_basicvsrpp_engines_where_basicvsrpp_runs_on_pytorch(
+    cuda_total_memory, total_memory, fp16
+) -> None:
+    cuda_total_memory(total_memory)
+
+    result = run_engine_preflight(AppSettings(compile_basicvsrpp=True, fp16_mode=fp16))
+
+    assert {r.key for r in result.requirements} == {"rfdetr"}
+
+
 def test_preflight_unet4x_encrypted_engine_satisfies(monkeypatch) -> None:
     """Frozen builds ship the encrypted unet-4x engine (.enc); preflight must accept it
     instead of always looking for the plaintext engine and warning about compilation."""
@@ -150,21 +174,50 @@ def test_preflight_off_nvidia_has_no_engine_requirements(monkeypatch, gpu, secon
     assert result.missing == ()
 
 
-@pytest.mark.parametrize(("routing", "engines"), [(True, {"rfdetr", "basicvsrpp"}), (False, {"rfdetr"})])
-def test_ltx_preflight_needs_basicvsrpp_only_for_the_small_mosaics_it_routes(routing, engines) -> None:
+@pytest.mark.parametrize("routing", [True, False])
+def test_ltx_preflight_needs_no_basicvsrpp_engine_for_the_small_mosaics_it_routes(routing) -> None:
     settings = AppSettings(restoration_model="ltx", ltx_auto_split=routing, secondary_restoration="unet-4x")
 
-    assert {r.key for r in run_engine_preflight(settings).requirements} == engines
+    assert {r.key for r in run_engine_preflight(settings).requirements} == {"rfdetr"}
 
 
-@pytest.mark.parametrize("language", ["en", "zh", "ja", "ko", "th"])
+def test_ltx_preflight_needs_basicvsrpp_for_a_range_restored_with_it() -> None:
+    job = JobItem(path=Path("in.mp4"), segments=(SegmentRange(0.0, 1.0, SegmentRestoration("basicvsrpp", None)),))
+
+    result = run_engine_preflight(AppSettings(restoration_model="ltx", ltx_auto_split=False), job)
+
+    assert {r.key for r in result.requirements} == {"rfdetr", "basicvsrpp"}
+
+
+@pytest.mark.parametrize("model", ["span", "realplksr"])
+def test_preflight_needs_the_upscaler_engines_for_each_video_size(tmp_path, model) -> None:
+    job = JobItem(path=write_dated_source(tmp_path / "source.mp4"))
+    settings = AppSettings(upscale_model=model, upscale_height=1080)
+
+    upscaler = next(r for r in run_engine_preflight(settings, job).missing if r.key == model)
+    for path in upscaler.paths:
+        _touch(path)
+
+    assert model not in {r.key for r in run_engine_preflight(settings, job).missing}
+
+
+def test_an_unreadable_video_does_not_hide_the_upscaler_engines_of_the_others(tmp_path) -> None:
+    unreadable = JobItem(path=tmp_path / "deleted.mp4")
+    readable = JobItem(path=write_dated_source(tmp_path / "source.mp4"))
+
+    missing = run_engine_preflight(AppSettings(upscale_model="span", upscale_height=1080), unreadable, readable).missing
+
+    assert "span" in {r.key for r in missing}
+
+
+@pytest.mark.parametrize("language", sorted(TRANSLATIONS))
 def test_first_run_warning_names_every_missing_engine_in_the_ui_language(gui_language, language) -> None:
     from jasna.gui.engine_preflight import first_run_warning
-    from jasna.gui.locales import t
+    from jasna.locales import t
 
     gui_language(language)
 
-    message = first_run_warning(("rfdetr", "yolo", "basicvsrpp", "unet_4x"))
+    message = first_run_warning(("rfdetr", "yolo", "basicvsrpp", "unet_4x", "span", "realplksr"))
 
     assert message.startswith(t("engine_first_run_body"))
     assert "_" not in message.split(t("engine_first_run_missing"))[1]

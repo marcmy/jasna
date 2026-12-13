@@ -3,6 +3,7 @@ import torch
 
 import jasna.restorer.basicvsrpp_mosaic_restorer as br
 import jasna.restorer.basicvsrpp_sub_engines as sub_engines
+from conftest import requires_gpu
 from jasna.models.basicvsrpp.mmagic.basicvsr_plusplus_net import BasicVSRPlusPlusNet
 
 
@@ -37,6 +38,23 @@ def test_raw_process_feeds_the_model_one_contiguous_clip_in_unit_range(monkeypat
     clip = model.captured_inputs
     assert clip.shape == (1, 2, 3, 256, 256) and clip.dtype == torch.float32 and clip.is_contiguous()
     assert torch.equal(clip[0], torch.stack(frames).float().div(255.0))
+
+
+@pytest.mark.usefixtures("nvidia_vendor")
+@pytest.mark.parametrize("engines_loaded", [True, False])
+def test_the_restorer_tells_whether_its_tensorrt_engines_loaded(monkeypatch, engines_loaded) -> None:
+    class _SplitForward:
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(br, "load_model", lambda checkpoint_path, device, fp16: _CaptureIdentityModel())
+    monkeypatch.setattr(sub_engines, "create_split_forward", lambda **_kwargs: _SplitForward() if engines_loaded else None)
+
+    restorer = br.BasicvsrppMosaicRestorer(
+        checkpoint_path="unused.pth", device=torch.device("cuda", 0), max_clip_size=30, use_tensorrt=True, fp16=True,
+    )
+
+    assert restorer.uses_tensorrt is engines_loaded
 
 
 @pytest.mark.parametrize("fast_fp16, dtype", [(True, torch.float16), (False, torch.float32)])
@@ -75,10 +93,10 @@ def test_amd_restores_through_the_eager_split_forward_when_graphs_are_off(monkey
     assert model.captured_inputs is None
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@requires_gpu
 def test_amd_graph_replay_matches_the_eager_forward(monkeypatch) -> None:
     torch.manual_seed(0)
-    generator = BasicVSRPlusPlusNet(mid_channels=16, num_blocks=1, spynet_pretrained=None).cuda().eval()
+    generator = BasicVSRPlusPlusNet(mid_channels=16, num_blocks=1).cuda().eval()
     monkeypatch.setattr(br, "is_amd_device", lambda device: True)
     monkeypatch.setattr(br, "load_model", lambda checkpoint_path, device, fp16: generator)
 
@@ -127,3 +145,19 @@ def test_tensorrt_restoration_is_the_same_from_a_side_stream() -> None:
         from_side_stream = restorer.raw_process(frames).float().cpu()
 
     torch.testing.assert_close(from_side_stream, expected, atol=2e-3, rtol=0)
+
+
+def test_a_closed_restorer_loads_its_model_again_on_the_next_clip(monkeypatch) -> None:
+    loads = []
+    monkeypatch.setattr(br, "load_model", lambda checkpoint_path, device, fp16: loads.append(1) or _CaptureIdentityModel())
+    restorer = br.BasicvsrppMosaicRestorer(
+        checkpoint_path="unused.pth", device=torch.device("cpu"), max_clip_size=30, use_tensorrt=False, fp16=False
+    )
+    clip = [torch.zeros(3, 4, 4, dtype=torch.uint8)] * 2
+
+    restorer.close()
+    assert restorer.model is None
+    restorer.raw_process(clip)
+    restorer.raw_process(clip)
+
+    assert len(loads) == 2

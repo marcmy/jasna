@@ -31,7 +31,10 @@ releases. This release mapping is shared by NVIDIA and AMD.
   `ninja` (in the `dev` extra) build the native LTX block on first use (see
   [Benchmarks](#benchmarks)); without them LTX runs its `torch.compile` path.
   On Windows start jasna from an x64 Developer prompt of VS 2022, so MSVC's
-  `cl` is on `PATH` (CUDA 13.0 does not accept VS 2026's MSVC).
+  `cl` is on `PATH` (CUDA 13.0 does not accept VS 2026's MSVC), or run
+  `python scripts/build_ltx_native.py` once from any shell: it finds Visual
+  Studio itself and keeps the built block for later runs. Run it again after
+  updating the code or torch, or changing the GPU.
 - Optional, NVIDIA: a `python_vali` wheel built from
   <https://codeberg.org/Kruk2/vali> (needs CUDA 13, `cmake`, `ninja`; on
   Windows also VS Build Tools 2022 with C++). Without that fork the decoder
@@ -146,6 +149,18 @@ AMF encodes nothing smaller than 96x38 (H.264), 384x128 (HEVC) or 320x128 (AV1) 
 smaller frames fail or hang, so `encoder_settings.require_encodable_size` rejects such
 videos before the job. `av1_amf` pads the width to a multiple of 8 (854 → 856); that is left as is.
 
+## Linux ARM64 on DGX Spark
+
+Use Ubuntu 24.04 on GB10 (`sm_121`), Python 3.13 and CUDA 13.0. The
+`linux-arm64-nvidia` package uses ARM64 binaries throughout. NVIDIA VFX
+is unavailable, so RTX Super Resolution and frame generation are disabled.
+
+For source builds, use the CUDA 13.0 aarch64 PyTorch index. Install the
+matching ARM64 PyAV 18.1.1 and VALI 4.8.8 wheels together. Stock PyAV wheels
+can lack NVIDIA video codecs. [Release sources](../../RELEASE_SOURCES.md)
+lists the FFmpeg revision and ARM64 change. Check the installed codecs with
+`python -c "import av; print(av.codec.Codec('hevc_nvenc', 'w'), av.codec.Codec('h264_cuvid', 'r'))"`.
+
 ## Windows on Arm (ARM64)
 
 The official installers are x86_64 only; on Windows 11 on Arm, run from source.
@@ -183,11 +198,11 @@ On GB10 this prints
 | PyTorch CUDA | works | native `win_arm64` wheels from [NVIDIA's index](https://pypi.nvidia.com/nvtorch_oot/), `sm_121` |
 | Restoration inference (torch path, e.g. BasicVSR++ checkpoints) | works | model forward passes verified on GB10 hardware |
 | Mosaic detection (RF-DETR / YOLO) | does not work yet | the NVIDIA path builds TensorRT engines; `tensorrt==10.16.1.11` has no `win_arm64` wheel, and engine builds with the 11.x ARM64 wheels fail |
-| Output encoding | does not work yet | PyAV `win_arm64` wheels ship without NVENC (`hevc_nvenc` missing in `av==18.1.0`) and there is no CPU encoder fallback |
+| Output encoding | works on the CPU | PyAV `win_arm64` wheels ship without NVENC (`hevc_nvenc` missing in `av==18.1.0`), so Jasna falls back to the CPU encoder; `--video-encoder cpu`, FFV1 and ProRes verified on GB10 |
 | LTX | not verified | `comfy-kitchen==0.2.38` does ship a `win_arm64` wheel; the Triton kernels have not been exercised on `sm_121` |
 
-The detection and encoder gaps are being worked on as separate small PRs,
-tracked in [#641](https://github.com/Kruk2/jasna/issues/641).
+The detection gap is being worked on as a separate small PR, tracked in
+[#641](https://github.com/Kruk2/jasna/issues/641).
 
 ## Run
 
@@ -204,6 +219,9 @@ has **Video Decoder** in the Expert view); the default `auto` prefers VALI on NV
 ```bash
 python -m pytest
 ```
+
+`PYTHON=python scripts/check.sh` is the quick check before a commit: it runs
+`ruff check` (the `dev` extra installs ruff) and the fast CPU-only tests.
 
 GUI tests need a screen; on a headless or locked desktop run them under
 `xvfb-run -a -s "-screen 0 1920x1080x24"` (the default 640x480 screen cuts
@@ -252,10 +270,10 @@ Three AMD paths run Triton kernels compiled ahead of time, on Linux and Windows
 alike: the BasicVSR++ propagation step
 (`restorer/basicvsrpp_fused_body.py`), the RF-DETR segmentation-head blocks
 (`mosaic/rfdetr_fused_head.py`) and the LTX VAE kernels
-(`models/ltx_vae/{na,diffusion,layout}_hip.py`). The Triton sources sit next to
-their launchers (`restorer/basicvsrpp_triton.py`, `mosaic/rfdetr_triton.py`,
-`models/ltx_vae/{na,diffusion,layout}_triton.py`; NVIDIA also runs `na_triton`
-JIT); `scripts/build_basicvsrpp_hipfbs.py`, `scripts/build_rfdetr_hipfbs.py` and
+(`models/ltx_vae/{na,diffusion,layout}_hip.py`). The BasicVSR++ and RF-DETR Triton sources sit next to their build scripts
+(`scripts/basicvsrpp_triton.py`, `scripts/rfdetr_triton.py`), the LTX VAE ones
+next to their launchers (`models/ltx_vae/{na,diffusion,layout}_triton.py`;
+NVIDIA also runs `na_triton` JIT); `scripts/build_basicvsrpp_hipfbs.py`, `scripts/build_rfdetr_hipfbs.py` and
 `scripts/build_ltx_vae_hipfbs.py` list the kernels; all build through
 `scripts/triton_hipfb.py` (compiler: `media/triton_hip.compile_hip`, shared with
 the LTX native block's AMD kernels)

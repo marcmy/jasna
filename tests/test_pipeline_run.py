@@ -1,18 +1,25 @@
-import re
+import logging
+import sys
 import threading
+import weakref
 from contextlib import ExitStack
 from fractions import Fraction
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import psutil
 import pytest
 import torch
-from av.video.reformatter import Colorspace as AvColorspace
 
-from factories import FakeFrameGeneration, make_pipeline, pass_context, primary_result, session_config, video_metadata
+from conftest import requires_nvidia
+from factories import (
+    FakeFrameGeneration, FakeLtxWorker, RecordingWriter, make_pipeline, pass_context,
+    primary_result, session_config, video_metadata,
+)
+from jasna import nvidia_gpus
+from jasna import pipeline as pipeline_module
 from jasna import pipeline_threads
-from jasna.accelerator import AcceleratorVendor
 from jasna.crop_buffer import RawCrop
 from jasna.media.encoder_settings import AMF_MIN_SIZE
 from jasna.media.probe import UnsupportedVideoError
@@ -20,17 +27,15 @@ from jasna.pipeline import NoFramesWrittenError, Pipeline
 from jasna.pipeline_items import ClipRestoreItem, FrameMeta, SENTINEL
 from jasna.pipeline_threads import earliest_blocking_seqs, run_async_secondary, starvation_action
 from jasna.restorer.restoration_pipeline import RestorationPipeline
-from jasna.session_factory import NOTHING_TO_DO, RestorationSession
+from jasna.segments import SegmentRange
+from jasna.session_factory import RestorationSession
 from jasna.tracking.clip_tracker import TrackedClip
 
 
 @pytest.fixture(autouse=True)
 def _mock_gpu_monitoring(cpu_gpu_memory):
     """Exercise the real thread flow on CPU without GPU memory monitoring."""
-    with (
-        patch("jasna.pipeline_threads.VramOffloader", autospec=True),
-        patch.object(Pipeline, "_log_memory_at_end"),
-    ):
+    with patch("jasna.pipeline_threads.VramOffloader", autospec=True):
         yield
 
 
@@ -43,6 +48,7 @@ class _WhitePrimary:
 
     device = torch.device("cpu")
     input_dtype = torch.float32
+    uses_tensorrt = False
 
     def __init__(self, error: Exception | None = None):
         self.error = error
@@ -119,6 +125,13 @@ class _BufferingAsyncRestorer:
         pass
 
 
+class _ClipDroppingAsyncRestorer(_BufferingAsyncRestorer):
+    """Async secondary restorer that never returns the clips it was given."""
+
+    def flush_all(self) -> None:
+        pass
+
+
 def _pipeline(*, primary=None, secondary=None, **overrides) -> Pipeline:
     return make_pipeline(
         restoration_pipeline=RestorationPipeline(primary or _WhitePrimary(), secondary_restorer=secondary),
@@ -128,11 +141,14 @@ def _pipeline(*, primary=None, secondary=None, **overrides) -> Pipeline:
     )
 
 
-def _reader(frames=None, error: Exception | None = None) -> MagicMock:
+def _reader(frames=None, error: Exception | None = None, batches=None) -> MagicMock:
+    """A decoder that yields ``batches`` of ``(frames, pts)``, or ``frames`` as one batch numbered from 0."""
     reader = MagicMock()
     reader.__enter__.return_value = reader
     if error:
         reader.frames.side_effect = error
+    elif batches is not None:
+        reader.frames.return_value = iter(batches)
     else:
         reader.frames.return_value = iter([] if frames is None else [(frames, list(range(len(frames))))])
     return reader
@@ -160,11 +176,11 @@ def _detect_one_clip(**kwargs):
     return 2
 
 
-def _run(pipeline, *, metadata=None, frames=None, decode_error=None, encode=None):
-    """Run ``pipeline`` over ``frames`` with detection faked and ``encode`` as the encoder's side effect; returns the
-    readers' and encoder's mocks."""
-    source = _reader(frames, decode_error)
-    blend = _reader(frames)
+def _run(pipeline, *, metadata=None, frames=None, decode_error=None, encode=None, batches=None):
+    """Run ``pipeline`` over ``frames`` (or ``batches``, see ``_reader``) with detection faked and ``encode`` as the
+    encoder's side effect; returns the readers' and encoder's mocks."""
+    source = _reader(frames, decode_error, batches)
+    blend = _reader(frames, batches=batches)
     reader_cls = MagicMock(side_effect=[source, blend])
     encoder = MagicMock(frames_encoded=0, output_fps=Fraction(24))
 
@@ -177,6 +193,7 @@ def _run(pipeline, *, metadata=None, frames=None, decode_error=None, encode=None
     with ExitStack() as stack:
         stack.enter_context(patch("jasna.pipeline.restoration_metadata", return_value=metadata or _fake_metadata()))
         stack.enter_context(patch("jasna.pipeline_threads.VideoReader", reader_cls))
+        stack.enter_context(patch("jasna.media.video_decoder.VideoReader", reader_cls))
         encoder_cls = stack.enter_context(patch("jasna.pipeline.VideoEncoder", return_value=encoder))
         stack.enter_context(patch("jasna.pipeline_threads.process_frame_batch", side_effect=_detect_one_clip))
         stack.enter_context(patch("jasna.pipeline_threads.finalize_processing"))
@@ -220,6 +237,94 @@ def test_a_run_warns_when_it_wrote_over_a_second_less_than_the_container_states(
     assert (f"Wrote 2 of {stated_frames} frames" in caplog.text) is warned
 
 
+GiB = 2**30
+
+
+@pytest.fixture
+def memory_readings(monkeypatch):
+    """10.2 GB VRAM free, 21.3 GB RAM available and 40.1 GB commit left."""
+    monkeypatch.setattr("jasna.pipeline.device_free_bytes", lambda _device: int(10.2 * GiB))
+    available_ram = psutil.virtual_memory()._replace(available=int(21.3 * GiB))
+    monkeypatch.setattr("jasna.pipeline.psutil.virtual_memory", lambda: available_ram)
+    monkeypatch.setattr("jasna.pipeline.committable_bytes", lambda: int(40.1 * GiB))
+
+
+def test_a_job_logs_the_memory_free_at_its_start_once(memory_readings, monkeypatch, caplog):
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr("jasna.pipeline.committable_bytes", lambda: 9 * GiB)
+
+    with caplog.at_level(logging.INFO, logger="jasna.pipeline"):
+        _run(_pipeline(), frames=torch.zeros((2, 3, 8, 8), dtype=torch.uint8))
+
+    assert [r.getMessage() for r in caplog.records if r.getMessage().startswith("Memory at job start")] == [
+        "Memory at job start: 10.2 GB VRAM free (whole card), 9.0 GB RAM available"
+    ]
+
+
+def test_a_job_logs_its_memory_plan(memory_records):
+    _run(_pipeline(encoder_vendor="cpu"), frames=torch.zeros((2, 3, 8, 8), dtype=torch.uint8))
+
+    assert [(record.kind, record.outcome) for record in memory_records("restore")] == [("plan", "within")]
+
+
+def test_a_job_whose_gpu_memory_cannot_be_read_runs_without_a_memory_plan(monkeypatch, memory_records):
+    def unreadable(_device):
+        raise RuntimeError("NVML: Unknown Error")
+
+    monkeypatch.setattr("jasna.pipeline.read_gpu_memory", unreadable)
+
+    _, _, encoder = _run(_pipeline(encoder_vendor="cpu"), frames=torch.zeros((2, 3, 8, 8), dtype=torch.uint8))
+
+    assert encoder.frames_encoded == 2
+    assert memory_records("restore") == []
+
+
+def test_a_segment_job_plans_its_encoder_as_unmeasured_without_resolving_a_whole_video_encoder(caplog):
+    plan = _pipeline(segments=(SegmentRange(0.0, 1.0),))._memory_plan(video_metadata(video_bitrate=0))
+
+    (restore,) = plan.passes
+    assert restore.record_inputs()["video_encoder"] == "unmeasured"
+    assert "No source bitrate" not in caplog.text
+
+
+@requires_nvidia
+def test_a_job_log_names_its_card_as_the_gpu_menu_does(caplog):
+    """With several cards, the log tells which one ran the job: its name and, as the GPU menu shows for two cards
+    of one model, the end of its UUID."""
+    with caplog.at_level(logging.INFO, logger="jasna.pipeline"):
+        pipeline_module._log_gpu_at_job_start(torch.device("cuda:0"))
+
+    [line] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("GPU: ")]
+    name, _, uuid_end = line.removeprefix("GPU: ").removesuffix(")").rpartition(" (")
+    assert name == torch.cuda.get_device_name(0) and len(uuid_end) == 6
+    assert any(gpu.uuid.endswith(uuid_end) for gpu in nvidia_gpus.read_nvidia_gpus(timeout=5.0))
+
+
+def _unreadable() -> int:
+    raise OSError("unreadable")
+
+
+@pytest.mark.parametrize(
+    ("unreadable", "line"),
+    [
+        (None, "Memory at job start: 10.2 GB VRAM free (whole card), 21.3 GB RAM available, 40.1 GB commit left"),
+        ("jasna.pipeline.committable_bytes", "Memory at job start: 10.2 GB VRAM free (whole card), 21.3 GB RAM available"),
+    ],
+    ids=["all-figures", "commit-unreadable"],
+)
+def test_windows_adds_the_commit_left_and_leaves_out_an_unreadable_figure(
+    memory_readings, monkeypatch, caplog, unreadable, line
+):
+    monkeypatch.setattr(sys, "platform", "win32")
+    if unreadable:
+        monkeypatch.setattr(unreadable, _unreadable)
+
+    with caplog.at_level(logging.INFO, logger="jasna.pipeline"):
+        pipeline_module._log_memory_at_job_start(torch.device("cpu"))
+
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.INFO] == [line]
+
+
 @pytest.mark.parametrize(
     ("pipeline_kwargs", "decode_error", "message"),
     [
@@ -228,8 +333,9 @@ def test_a_run_warns_when_it_wrote_over_a_second_less_than_the_container_states(
         ({"secondary": _FailingSecondary()}, None, "secondary boom"),
         ({"secondary": _BufferingAsyncRestorer(push_error=RuntimeError("push boom"))}, None, "push boom"),
         ({"secondary": _BufferingAsyncRestorer(pop_error=RuntimeError("pop boom"))}, None, "pop boom"),
+        ({"secondary": _ClipDroppingAsyncRestorer()}, None, "returned no result for 1 clip"),
     ],
-    ids=["decode", "primary", "secondary", "async-secondary-push", "async-secondary-pop"],
+    ids=["decode", "primary", "secondary", "async-secondary-push", "async-secondary-pop", "async-secondary-lost-clip"],
 )
 def test_run_raises_a_worker_thread_error(pipeline_kwargs, decode_error, message):
     with pytest.raises(RuntimeError, match=message):
@@ -363,6 +469,16 @@ def test_the_settings_tag_records_the_deinterlacing_that_ran(field_order, record
     assert encoder_cls.call_args.kwargs["settings"]["output"]["deinterlace"] == recorded
 
 
+@pytest.mark.parametrize("loaded_tensorrt", [True, False])
+def test_the_settings_tag_records_whether_basicvsrpp_ran_on_tensorrt(loaded_tensorrt):
+    primary = _WhitePrimary()
+    primary.uses_tensorrt = loaded_tensorrt
+
+    _, encoder_cls, _ = _run(_pipeline(primary=primary), frames=torch.zeros((2, 3, 8, 8), dtype=torch.uint8))
+
+    assert encoder_cls.call_args.kwargs["settings"]["basicvsrpp"]["tensorrt"] is loaded_tensorrt
+
+
 def test_frame_generation_doubles_the_frames_and_rate_before_the_encoder():
     generator = FakeFrameGeneration(lambda previous, current: previous)
     with patch("jasna.frame_generation.RtxFrameGeneration", return_value=generator):
@@ -373,12 +489,16 @@ def test_frame_generation_doubles_the_frames_and_rate_before_the_encoder():
     assert generator.calls == 1 and generator.closed
 
 
-def _pipeline_without_restoration_model(*, source_metadata=None, **overrides) -> Pipeline:
+def _session_without_models() -> RestorationSession:
+    return RestorationSession(device=torch.device("cpu"), restoration_pipeline=None, log_callback=None)
+
+
+def _pipeline_without_restoration_model(*, source_metadata=None, session=None, **overrides) -> Pipeline:
     return Pipeline(
         config=session_config(
             restoration_model_name="none", restoration_model_path=None, batch_size=2, disable_progress=True, **overrides
         ),
-        session=RestorationSession(device=torch.device("cpu"), restoration_pipeline=None, log_callback=None),
+        session=session or _session_without_models(),
         input_video=Path("in.mp4"),
         output_video=Path("out.mkv"),
         progress_callback=None,
@@ -401,9 +521,60 @@ def test_a_job_without_a_restoration_model_generates_frames_and_restores_no_mosa
     assert pipeline.completed
 
 
-def test_a_job_without_a_restoration_model_and_nothing_to_change_is_refused():
-    with pytest.raises(UnsupportedVideoError, match=re.escape(NOTHING_TO_DO)):
-        _run(_pipeline_without_restoration_model(deinterlace="off"))
+def test_a_job_without_a_restoration_model_decodes_the_video_once_at_the_output_frame_rate():
+    pipeline = _pipeline_without_restoration_model(retarget_high_fps="on")
+
+    reader_cls, _, encoder = _run(
+        pipeline, metadata=video_metadata(fps=60, num_frames=5), frames=torch.zeros((2, 3, 8, 8), dtype=torch.uint8)
+    )
+
+    assert [call.kwargs["frame_stride"] for call in reader_cls.call_args_list] == [2]
+    assert encoder.frames_encoded == 2 and pipeline.completed
+
+
+def test_decoding_once_writes_the_frames_and_timestamps_the_restoration_pass_wrote():
+    frames = torch.arange(5 * 3 * 8 * 8).reshape(5, 3, 8, 8).to(torch.uint8)
+    batches = [(frames[:2], [0, 1001]), (frames[2:4], [2002, 3003]), (frames[4:], [4004])]
+    metadata = video_metadata(num_frames=5)
+    pipeline = _pipeline_without_restoration_model(sharpen_strength=0.5)
+    from_pass = RecordingWriter()
+
+    with (
+        patch("jasna.pipeline_threads.VideoReader", side_effect=[_reader(batches=batches), _reader(batches=batches)]),
+        patch("jasna.pipeline_threads.torch.cuda.set_device"),
+    ):
+        error = pipeline_threads.run_restoration_pass(
+            pipeline, metadata, from_pass, threading.Event(), seek_ts=None, use_async_secondary=False, effect_ranges=()
+        )
+    reader_cls, _, encoder = _run(pipeline, metadata=metadata, batches=batches)
+
+    assert error is None and reader_cls.call_count == 1
+    written = [call.args for call in encoder.encode.call_args_list]
+    assert [pts for _, pts in written] == [pts for _, pts in from_pass.written] == [0, 1001, 2002, 3003, 4004]
+    assert all(torch.equal(frame, passed) for (frame, _), (passed, _) in zip(written, from_pass.written, strict=True))
+    assert torch.equal(torch.stack([frame for frame, _ in written]), frames)
+
+
+def test_a_job_without_ltx_work_stops_the_ltx_worker_the_previous_job_left():
+    session, worker = _session_without_models(), FakeLtxWorker()
+    session.ltx_worker = worker
+    generator = FakeFrameGeneration(lambda previous, current: previous)
+    pipeline = _pipeline_without_restoration_model(frame_generation="2x", session=session)
+
+    with patch("jasna.frame_generation.RtxFrameGeneration", return_value=generator):
+        _run(pipeline, frames=torch.zeros((2, 3, 8, 8), dtype=torch.uint8))
+
+    assert pipeline.completed and worker.stopped and session.ltx_worker is None
+
+
+def test_a_job_without_a_restoration_model_and_nothing_to_change_encodes_the_video_again():
+    frames = torch.arange(2 * 3 * 8 * 8).reshape(2, 3, 8, 8).to(torch.uint8)
+    pipeline = _pipeline_without_restoration_model(deinterlace="off")
+
+    _, _, encoder = _run(pipeline, frames=frames)
+
+    assert torch.equal(torch.stack([call.args[0] for call in encoder.encode.call_args_list]), frames)
+    assert pipeline.detection_model is None and pipeline.completed
 
 
 def test_a_job_without_a_restoration_model_that_would_upscale_to_a_smaller_height_says_so():
@@ -432,7 +603,7 @@ def test_ltx_loads_frame_generation_only_when_compose_opens_the_writer(tmp_path)
     pipeline.configure_vr(_fake_metadata())
     with (
         patch("jasna.ltx.vram_budget.whole_video_large_canvas", return_value=False),
-        patch("jasna.ltx.spans.video_frames"),
+        patch("jasna.media.frames.video_frames"),
         patch("jasna.ltx.restore.restore_video") as restore_video,
         patch("jasna.pipeline.VideoEncoder"),
         patch("jasna.frame_generation.RtxFrameGeneration") as generation_cls,
@@ -445,23 +616,20 @@ def test_ltx_loads_frame_generation_only_when_compose_opens_the_writer(tmp_path)
     generation_cls.assert_called_once_with(torch.device("cpu"), 8, 8)
 
 
-@pytest.mark.parametrize(
-    ("color_space", "supported"),
-    [
-        (AvColorspace.ITU709, True),
-        (AvColorspace.ITU601, True),
-        (AvColorspace.BT2020, True),
-        (AvColorspace.SMPTE240M, False),
-    ],
-)
-def test_validate_metadata_accepts_only_supported_color_spaces(color_space, supported):
-    metadata = _fake_metadata()
-    metadata.color_space = color_space
-    if supported:
-        make_pipeline().validate_metadata(metadata)
-    else:
-        with pytest.raises(UnsupportedVideoError, match="Only BT.709, BT.601, and BT.2020"):
-            make_pipeline().validate_metadata(metadata)
+@pytest.mark.usefixtures("nvidia_vendor")
+def test_an_ltx_job_warns_once_about_an_encoder_option_it_resolves_for_the_vram_estimate_and_the_encoder(tmp_path, caplog):
+    metadata = video_metadata(video_width=8192, video_height=4096, video_bitrate=0)
+    pipeline = _pipeline(
+        device=torch.device("cuda", 0), restoration_model_name="ltx", ltx_files=MagicMock(transformer_name="t"),
+        vr_mode="off",
+    )
+    pipeline.resume = MagicMock(directory=tmp_path)
+    pipeline.configure_vr(metadata)
+
+    with patch("jasna.media.frames.video_frames"), patch("jasna.ltx.restore.restore_video"):
+        pipeline._run_ltx(metadata)
+
+    assert caplog.text.count("No source bitrate") == 1
 
 
 def test_run_rejects_a_video_too_small_for_the_amd_encoder_before_processing():
@@ -489,6 +657,58 @@ def test_a_failing_gpu_memory_reading_neither_fails_the_job_nor_hides_its_error(
     ):
         _pipeline(encoder_vendor="amd").run()
     assert "NVML: Unknown Error" in caplog.text
+
+
+def test_a_job_logs_the_whole_cards_vram_in_use_at_its_end(monkeypatch, caplog):
+    monkeypatch.setattr("jasna.pipeline.device_used_bytes", lambda _device: 20 * GiB)
+
+    with caplog.at_level(logging.INFO, logger="jasna.pipeline"):
+        _run(_pipeline(), frames=torch.zeros((2, 3, 8, 8), dtype=torch.uint8))
+
+    assert "VRAM usage at end — 20480.0 MiB" in caplog.messages
+
+
+def test_a_failing_gpu_memory_reading_at_the_end_does_not_fail_a_finished_job(monkeypatch, caplog):
+    def unreadable(_device):
+        raise RuntimeError("NVML: Unknown Error")
+
+    monkeypatch.setattr("jasna.pipeline.device_used_bytes", unreadable)
+    pipeline = _pipeline()
+
+    _run(pipeline, frames=torch.zeros((2, 3, 8, 8), dtype=torch.uint8))
+
+    assert pipeline.completed
+    assert "NVML: Unknown Error" in caplog.text
+
+
+def test_the_idle_primary_thread_lets_go_of_the_last_clips_crops():
+    ctx = pass_context(restoration_pipeline=RestorationPipeline(_WhitePrimary(), secondary_restorer=None))
+    crop = torch.zeros((3, 4, 4), dtype=torch.uint8)
+    crop_alive = weakref.ref(crop)
+    clip = TrackedClip(
+        track_id=42,
+        start_frame=0,
+        mask_resolution=(8, 8),
+        bboxes=[np.array([1, 1, 5, 5], dtype=np.float32)],
+        masks=[torch.ones((8, 8), dtype=torch.bool)],
+    )
+    raw_crops = [RawCrop(crop=crop, enlarged_bbox=(1, 1, 5, 5), crop_shape=(4, 4))]
+    ctx.clip_queue.put(
+        ClipRestoreItem(clip=clip, raw_crops=raw_crops, frame_shape=(8, 8), keep_start=0, keep_end=1, crossfade_weights=None)
+    )
+    del crop, clip, raw_crops
+
+    with patch("jasna.pipeline_threads.torch.cuda.set_device"):
+        primary = threading.Thread(target=pipeline_threads.primary_restore_loop, args=(ctx,), daemon=True)
+        primary.start()
+        ctx.secondary_queue.get(timeout=5)
+        idle_again = ctx.primary_idle_event.wait(timeout=5)
+        crop_kept_while_idle = crop_alive() is not None
+        ctx.clip_queue.put(SENTINEL)
+        primary.join(timeout=5)
+
+    assert idle_again and ctx.error_holder == []
+    assert not crop_kept_while_idle
 
 
 def _run_async_secondary(restorer, results, *, primary_idle: bool):
@@ -529,6 +749,28 @@ def test_async_secondary_flushes_the_earliest_blocking_clip_when_starved(monkeyp
 
     assert restorer.flushes == [{0}, {1}]
     assert [sr.track_id for sr in forwarded] == [0, 1]
+
+
+def test_async_secondary_forwards_a_clip_that_completes_before_its_push_returns(monkeypatch):
+    monkeypatch.setattr(pipeline_threads, "_ASYNC_POLL_TIMEOUT", 0.001)
+    popped = threading.Event()
+    popped_before_push_returned = []
+
+    class _CompleteDuringPush(_BufferingAsyncRestorer):
+        """Like TVAI with an empty keep range: the clip is complete before ``push_clip`` returns."""
+
+        def push_clip(self, frames_256, *, keep_start, keep_end):
+            seq = super().push_clip(frames_256, keep_start=keep_start, keep_end=keep_end)
+            self.ready.append(seq)
+            popped_before_push_returned.append(popped.wait(timeout=5))
+            return seq
+
+    restorer = _CompleteDuringPush(on_pop=lambda _restorer: popped.set())
+
+    _, forwarded = _run_async_secondary(restorer, [primary_result(track_id=7, keep_end=0)], primary_idle=False)
+
+    assert popped_before_push_returned == [True]
+    assert [(sr.track_id, sr.restored_frames) for sr in forwarded] == [(7, [])]
 
 
 def test_async_secondary_stops_after_a_cancel_mid_pass_without_flushing(monkeypatch):
@@ -590,3 +832,13 @@ def test_starvation_action(starved, flushed, since_push, since_flush, action):
 )
 def test_earliest_blocking_seqs(clips, expected):
     assert earliest_blocking_seqs({seq: primary_result(**clip) for seq, clip in clips.items()}) == expected
+
+
+def test_unreadable_process_ram_does_not_fail_a_finished_job(monkeypatch, caplog):
+    monkeypatch.setattr(pipeline_module.psutil.Process, "memory_info", lambda self: _unreadable())
+    pipeline = _pipeline()
+
+    _run(pipeline, frames=torch.zeros((2, 3, 8, 8), dtype=torch.uint8))
+
+    assert pipeline.completed
+    assert "unreadable" in caplog.text

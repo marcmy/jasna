@@ -11,7 +11,8 @@ import customtkinter as ctk
 from PIL import Image
 
 from jasna.gui.components import Tooltip, format_duration
-from jasna.gui.locales import t
+from jasna.locales import t
+from jasna.gui.ltx_models import reason_text
 from jasna.gui.ltx_seed_preview import LtxSeedPreviewWorker, SeedFailed, SeedFrame, SeedProgress, SeedReady
 from jasna.gui.models import AppSettings
 from jasna.gui.queues import queued_now
@@ -32,16 +33,13 @@ def range_key(segment: SegmentRange) -> RangeKey:
 
 def ltx_render_seconds(settings: AppSettings, metadata: VideoMetadata, segment: SegmentRange) -> float:
     """Estimated LTX render time of ``segment`` on this GPU."""
-    import torch
-
-    from jasna.ltx.model_files import bundle_names
+    from jasna.gui.video_session import GUI_DEVICE
+    from jasna.ltx.speed import SEGMENT_BUDGET, model_profile_key, profile_path, segment_estimate_seconds
     from jasna.ltx.windows import window_hop
-    from jasna.ltx.speed import profile_path, segment_estimate_seconds
 
     return segment_estimate_seconds(
         profile_path(),
-        torch.cuda.get_device_name(0),
-        bundle_names(settings.ltx_model, fast=settings.ltx_fast, previous=settings.ltx_previous_models)[0],
+        model_profile_key(GUI_DEVICE, settings, SEGMENT_BUDGET),
         frames=max(1, round(segment.duration * metadata.mean_fps)),
         fps=float(metadata.mean_fps),
         megapixels=metadata.video_width * metadata.video_height / 1e6,
@@ -284,7 +282,7 @@ class SeedPanel(ctk.CTkFrame):
             ),
             state="disabled" if reason is not None or self._scanning() else "normal",
         )
-        self._render_tooltip.set_text(t(reason) if reason else t("tip_segments_ltx_render"))
+        self._render_tooltip.set_text(reason_text(reason) if reason else t("tip_segments_ltx_render"))
         if not self._render_btn.winfo_manager():
             self._render_btn.pack(side="left")
 

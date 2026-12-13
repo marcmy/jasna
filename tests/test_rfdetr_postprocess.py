@@ -6,6 +6,7 @@ import numpy as np
 import torch
 import pytest
 
+from conftest import requires_gpu
 from jasna.mosaic.rfdetr import RfDetrMosaicDetectionModel
 
 
@@ -49,7 +50,7 @@ def test_postprocess_drops_confident_empty_boxes(device):
     assert kept_masks[0].cpu().view(-1).tolist() == [False, True]
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@requires_gpu
 def test_postprocess_waits_for_the_gpu_once():
     b, q = 4, 200
     kwargs = dict(
@@ -139,6 +140,20 @@ class TestRfDetrPreprocess:
 
 
 class TestRfDetrCall:
+    def test_discovery_keeps_the_best_scores_without_merging_masks(self):
+        model, runner = _build_rfdetr_model()
+        runner.infer.return_value = {
+            "pred_logits": torch.tensor([[[-5.0], [3.0]], [[-2.0], [-4.0]]]),
+            "pred_masks": torch.ones(2, 2, 8, 8),
+        }
+        frames = torch.zeros(2, 3, 16, 16, dtype=torch.uint8)
+        scores, masks = model.scan_scores_masks(frames, mask_hw=(4, 4))
+        discovery, unused = model.scan_scores_masks(frames, mask_hw=None)
+
+        assert masks.shape == (2, 4, 4) and unused is None
+        assert torch.equal(discovery, scores)
+        torch.testing.assert_close(scores, torch.tensor([3.0, -2.0]).sigmoid())
+
     def test_call_returns_detections(self):
         model, mock_runner = _build_rfdetr_model()
 
@@ -248,7 +263,7 @@ def _amd_model(monkeypatch, device: torch.device) -> RfDetrMosaicDetectionModel:
 
 
 class TestRfDetrOwnStream:
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    @requires_gpu
     def test_amd_stream_sees_the_frames_the_caller_is_still_writing(self, monkeypatch):
         model = _amd_model(monkeypatch, torch.device("cuda"))
         frames = torch.zeros(4, 3, 64, 64, dtype=torch.uint8, device="cuda")

@@ -8,7 +8,7 @@ import pytest
 import torch
 from PIL import Image
 
-from factories import video_metadata
+from factories import GUI_WEIGHTS_DIR, gui_session_config, video_metadata
 
 from jasna.gui import ltx_seed_preview
 from jasna.gui.ltx_seed_preview import (
@@ -21,6 +21,7 @@ from jasna.gui.ltx_seed_preview import (
 )
 from jasna.gui.models import AppSettings
 from jasna.ltx.inference import Cancelled
+from jasna.ltx.tracks import MAX_GAP
 from jasna.media.splice import KeyframeIndex
 from jasna.progressbar import StageProgress
 from jasna.segments import SegmentRange
@@ -49,6 +50,10 @@ def test_seed_frame_writer_saves_the_left_eye_of_vr(tmp_path, stereo, size) -> N
         assert image.size == size
 
 
+def _prepared_key(segment: SegmentRange, settings: AppSettings) -> tuple:
+    return prepared_key(segment, settings, gui_session_config(settings))
+
+
 @pytest.mark.parametrize("segment, changes, changes_key", [
     (SegmentRange(1, 2), {"lut_path": "x.cube", "ltx_seed": 5}, False),
     (SegmentRange(1, 2), {"detection_score_threshold": 0.9}, True),
@@ -57,12 +62,44 @@ def test_seed_frame_writer_saves_the_left_eye_of_vr(tmp_path, stereo, size) -> N
     (SegmentRange(1, 2), {"vr_projection": "fisheye"}, True),
     (SegmentRange(1, 2), {"vr_mode": "off"}, True),
     (SegmentRange(1, 2), {"ltx_model": "undistilled"}, True),
+    (SegmentRange(1, 2), {"ltx_trial": True}, True),
+    (SegmentRange(1, 2), {"ltx_auto_split": False}, True),
+    (SegmentRange(1, 2), {"max_detection_gap": MAX_GAP}, False),
+    (SegmentRange(1, 2), {"max_detection_gap": MAX_GAP + 5}, True),
+    (SegmentRange(1, 2), {"min_detection_duration": 30}, True),
+    (SegmentRange(1, 2), {"deinterlace": "double"}, True),
     (SegmentRange(1, 3), {}, True),
 ])
 def test_prepared_key_follows_range_detection_canvas_vr_and_model_but_not_the_look(segment, changes, changes_key) -> None:
     settings = replace(AppSettings(), restoration_model="ltx")
 
-    assert (prepared_key(segment, replace(settings, **changes)) != prepared_key(SegmentRange(1, 2), settings)) == changes_key
+    assert (_prepared_key(segment, replace(settings, **changes)) != _prepared_key(SegmentRange(1, 2), settings)) == changes_key
+
+
+def test_prepared_key_follows_the_size_below_which_basicvsrpp_restores_a_mosaic() -> None:
+    settings = replace(AppSettings(), restoration_model="ltx", ltx_auto_split=True, ltx_auto_split_percent=10)
+
+    assert _prepared_key(SegmentRange(1, 2), replace(settings, ltx_auto_split_percent=20)) != _prepared_key(
+        SegmentRange(1, 2), settings
+    )
+
+
+def test_a_seed_preview_sizes_the_encoder_as_the_range_job_does(tmp_path, monkeypatch, nvidia_vendor) -> None:
+    """The job keeps the source codec and matches the source's B-frames, whatever the output menu shows."""
+    monkeypatch.setattr("jasna.media.video_encoder.gpu_encoder_failure", lambda device, codec: None)
+    monkeypatch.setattr("jasna.engine_paths.model_weights_dir", lambda: GUI_WEIGHTS_DIR)
+    monkeypatch.setattr(
+        "jasna.mosaic.detection_registry.require_detection_model_weights", lambda name: GUI_WEIGHTS_DIR / f"{name}.onnx"
+    )
+    source = video_metadata(codec_name="h264", profile="High", pixel_format="yuv420p")
+    index = replace(KEYFRAMES, max_b_frames=3, uses_b_references=True)
+    renderer = ltx_seed_preview.SeedRenderer(tmp_path / "source.mp4", source, index, tmp_path)
+
+    spec, options = renderer.job_fragment_encoder(replace(AppSettings(), codec="av1", encoder_custom_args="tune=uhq"))
+
+    assert spec.encoder_name == "h264_nvenc"
+    assert (options["bf"], options["b_ref_mode"]) == ("3", "middle")
+    assert options.get("tune") != "uhq"  # an AV1 setting the H.264 encoder refuses
 
 
 class _Renderer:

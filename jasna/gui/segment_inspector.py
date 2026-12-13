@@ -10,7 +10,8 @@ import customtkinter as ctk
 
 from jasna.gui.components import Tooltip
 from jasna.gui.icons import NativeIconButton
-from jasna.gui.locales import t
+from jasna.locales import t
+from jasna.gui.ltx_models import reason_text
 from jasna.gui.segment_editor_state import SegmentEditorState
 from jasna.gui.segment_seed_panel import SeedPanel
 from jasna.gui.settings_sections.restoration_model import parse_seed
@@ -29,7 +30,7 @@ class RestorationInspector(ctk.CTkFrame):
         *,
         state: SegmentEditorState,
         job_ltx_seed: int,
-        ltx_key: str,
+        ltx_tooltip: str,
         ltx_label: str,
         ltx_blocked_reason: str | None,
         scanning: Callable[[], bool],
@@ -40,7 +41,7 @@ class RestorationInspector(ctk.CTkFrame):
         super().__init__(master, fg_color=Colors.BG_PANEL, corner_radius=Sizing.BORDER_RADIUS)
         self._state = state
         self._job_ltx_seed = job_ltx_seed
-        self._ltx_key = ltx_key
+        self._ltx_tooltip = ltx_tooltip
         self._ltx_blocked_reason = ltx_blocked_reason
         self._scanning = scanning
         self._on_edited = on_edited
@@ -170,7 +171,7 @@ class RestorationInspector(ctk.CTkFrame):
         self._model_radios["ltx"].configure(
             state="disabled" if locked or (blocked is not None and restoration.model != "ltx") else "normal"
         )
-        self._ltx_radio_tooltip.set_text(t(blocked) if blocked else t(f"tip_model_{self._ltx_key}"))
+        self._ltx_radio_tooltip.set_text(reason_text(blocked) if blocked else self._ltx_tooltip)
         if restoration.model == "ltx":
             self._seed_label.grid(row=1, column=0, sticky="w", padx=(8, 6), pady=(0, 6))
             self._seed_entry.grid(row=1, column=1, sticky="ew", pady=(0, 6))

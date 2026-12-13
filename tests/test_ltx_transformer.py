@@ -10,7 +10,8 @@ from factories import ltx_block_inputs, ltx_block_weights
 from jasna.ltx import kernel_policy
 from jasna.ltx import transformer as T
 from jasna.ltx.windows import WINDOW_HOP, shared_latents, window_hop
-from jasna.ltx.sampler import fuse_overlaps, patchify, unpatchify
+from jasna.ltx.sampler import fuse_overlaps, patchify, unpatchify, window_groups
+from jasna.memory_costs import denoise_window_state, denoise_window_workspace
 
 
 def test_rotation_is_its_own_inverse():
@@ -52,16 +53,17 @@ def test_block_matches_across_token_chunking(monkeypatch):
     assert not torch.equal(whole, skipped)
 
 
-def test_fp16_prompt_attention_keeps_the_block_in_bf16():
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_prompt_attention_dtype_keeps_the_block_in_bf16(dtype):
     generator = torch.Generator().manual_seed(0)
     dim, heads = 64, 4
     weights = ltx_block_weights(dim, heads, generator)
     x, cond, context, rope = ltx_block_inputs(dim, heads, generator)
     prompt = T.prompt_key_value(weights, cond, context, heads=heads)
     bf16 = T.block_forward(weights, x, cond, prompt, rope, heads=heads)
-    fp16 = T.block_forward(weights, x, cond, tuple(t.half() for t in prompt), rope, heads=heads)
-    assert fp16.dtype == torch.bfloat16
-    torch.testing.assert_close(fp16, bf16, atol=2e-2, rtol=2e-2)
+    other = T.block_forward(weights, x, cond, tuple(t.to(dtype) for t in prompt), rope, heads=heads)
+    assert other.dtype == torch.bfloat16
+    torch.testing.assert_close(other, bf16, atol=2e-2, rtol=2e-2)
 
 
 def test_latent_positions_are_causal_seconds():
@@ -214,15 +216,6 @@ def test_ltx_names_every_visible_amd_gpu_when_kitchen_refuses_the_mix(monkeypatc
         T.require_kernels(torch.device("cuda"))
 
 
-def test_compiled_functions_fail_instead_of_running_eager_past_the_recompile_limit(monkeypatch, torch_config):
-    from jasna.tensor_utils import compile_static
-
-    torch_config(torch._dynamo.config, fail_on_recompile_limit_hit=False)
-    monkeypatch.setattr(torch, "compile", lambda fn, **kwargs: fn)
-    compile_static(T.block_forward, mode="default", device=torch.device("cpu"), dtype=torch.bfloat16)
-    assert torch._dynamo.config.fail_on_recompile_limit_hit is True
-
-
 def test_sampler_settings_come_from_the_model_file():
     from jasna.ltx.sampler import sampler_settings
 
@@ -233,9 +226,7 @@ def test_sampler_settings_come_from_the_model_file():
 
 
 def test_window_state_halves_without_stg():
-    from jasna.ltx import sampler
-
-    assert sampler._window_state_bytes(100, stg=True) == 2 * sampler._window_state_bytes(100, stg=False)
+    assert denoise_window_state(100, stg=True).bytes == 2 * denoise_window_state(100, stg=False).bytes
 
 
 def test_an_unwritable_compile_cache_is_a_warning(tmp_path, monkeypatch, caplog):
@@ -315,14 +306,31 @@ def test_int8_cross_attention_runs_on_amd_and_blackwell(architecture, expected):
     assert kernel_policy.int8_cross_attention(architecture) is expected
 
 
-@pytest.mark.parametrize("int8_cross, expected", [(True, "int8"), (False, "sdpa")])
-def test_prompt_cross_attention_runs_int8_attention_where_enabled(monkeypatch, int8_cross, expected):
-    q, k, v = torch.randn(1, 2, 8, 64), torch.randn(1, 2, 4, 64), torch.randn(1, 2, 4, 64)
+@pytest.mark.parametrize("half, fast_fp16, expected", [
+    (torch.bfloat16, True, torch.bfloat16),
+    (torch.float16, True, torch.float16),
+    (torch.float16, False, torch.float32),
+])
+def test_prompt_attention_runs_in_fp32_only_where_fp16_is_slow(monkeypatch, half, fast_fp16, expected):
+    monkeypatch.setattr(T, "half_dtype", lambda device: half)
+    monkeypatch.setattr(T, "has_fast_fp16", lambda device: fast_fp16)
+    assert T.prompt_attention_dtype(torch.device("cuda")) == expected
+
+
+@pytest.mark.parametrize("attention, int8_cross, dtype, expected", [
+    (T.cross_attention, True, torch.bfloat16, "int8"),
+    (T.cross_attention, False, torch.bfloat16, "sdpa"),
+    (T.cross_attention, True, torch.float32, "sdpa"),
+    (T.self_attention, False, torch.bfloat16, "int8"),
+    (T.self_attention, False, torch.float32, "sdpa"),
+])
+def test_attention_runs_int8_where_enabled_on_16_bit_inputs(monkeypatch, attention, int8_cross, dtype, expected):
+    q, k, v = (torch.randn(1, 2, tokens, 64, dtype=dtype) for tokens in (8, 4, 4))
     monkeypatch.setattr(T, "_int8_attention", lambda q, k, v: "int8")
     monkeypatch.setattr(T, "_int8_cross_attention", int8_cross)
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
     monkeypatch.setattr(T.F, "scaled_dot_product_attention", lambda q, k, v: "sdpa")
-    assert T.cross_attention(q, k, v) == expected
+    assert attention(q, k, v) == expected
 
 
 def test_amd_runs_ltx_without_triton(monkeypatch):
@@ -332,3 +340,19 @@ def test_amd_runs_ltx_without_triton(monkeypatch):
     monkeypatch.setattr(torch.version, "hip", "7.0")
     monkeypatch.setattr(comfy_kitchen, "int8_attention_is_available", lambda device: True)
     T.require_kernels(torch.device("cuda"))
+
+
+def test_windows_are_grouped_by_what_fits_in_the_free_memory():
+    full, short = 8192, 1024
+    room_for = lambda tokens: (
+        sum(denoise_window_state(t, stg=False).bytes for t in tokens)
+        + denoise_window_workspace(max(tokens), feed_forward_chunk_rows=T.CHUNK_ROWS).bytes
+    )
+    assert window_groups([full] * 5, room_for([full] * 2), stg=False) == [range(0, 2), range(2, 4), range(4, 5)]
+    assert window_groups([full, short, short, full], room_for([full, short, short]), stg=False) == [range(0, 3), range(3, 4)]
+    assert window_groups([full, full], 0, stg=False) == [range(0, 1), range(1, 2)]
+    assert window_groups([full] * 2, room_for([full] * 2), stg=True) == [range(0, 1), range(1, 2)]
+
+
+def test_windows_of_mixed_lengths_share_a_group():
+    assert window_groups([8192, 8192, 1024, 1024, 8192], 1 << 40, stg=False) == [range(0, 5)]

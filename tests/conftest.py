@@ -1,6 +1,7 @@
 """Load NVIDIA TensorRT DLLs first when the active environment provides them."""
 import gc
 import hashlib
+import logging
 import os
 import sys
 import time
@@ -13,7 +14,9 @@ import pytest
 _HAS_TENSORRT = find_spec("tensorrt") is not None
 
 if _HAS_TENSORRT and find_spec("tensorrt_libs") is not None:
-    import tensorrt_libs
+    import tensorrt_libs  # noqa: F401
+
+import torch
 
 collect_ignore = [] if _HAS_TENSORRT else [
     "test_rtx_superres_restorer.py",
@@ -74,6 +77,16 @@ def restored_environment():
     ``--device`` or the GUI's GPU choice hides the GPU from later tests' subprocesses."""
     with patch.dict(os.environ):
         yield
+
+
+@pytest.fixture(autouse=True)
+def restored_root_log_level():
+    """Undo the root logger level a test's real CLI entry point sets (``--log-level``, default
+    error): later tests would log no warning for ``caplog`` to see."""
+    root = logging.getLogger()
+    level = root.level
+    yield
+    root.setLevel(level)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -183,7 +196,7 @@ def make_jasna_app(monkeypatch, tmp_path, user_config_dir):
     from jasna.accelerator import AcceleratorVendor
     from jasna.gui import app as app_module, system_checks, system_stats
 
-    monkeypatch.setattr(system_checks, "warm_up_cuda", lambda: (AcceleratorVendor.NVIDIA, True, True))
+    monkeypatch.setattr(system_checks, "warm_up_cuda", lambda: (AcceleratorVendor.NVIDIA, True, True, True))
     # The real reading runs nvidia-smi: its thread would outlive the window, and a garbage
     # collection on it then waits forever for the closed window to free a Tk image.
     idle = system_stats.SystemStats(gpu_util=0, vram_util=0, ram_util=0, cpu_util=0, nvidia_gpus=())
@@ -229,7 +242,7 @@ def jasna_app(make_jasna_app):
 @pytest.fixture
 def gui_language(user_config_dir):
     """Switch the GUI language for one test; the choice is saved under ``tmp_path``."""
-    from jasna.gui.locales import get_locale
+    from jasna.locales import get_locale
 
     locale = get_locale()
     original = locale.current_language
@@ -302,6 +315,13 @@ def hidpi(request):
         ctk.set_window_scaling(1.0)
 
 
+requires_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+requires_nvidia = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None, reason="needs an NVIDIA GPU"
+)
+requires_amd = pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is None, reason="needs an AMD GPU")
+
+
 @pytest.fixture
 def nvidia_vendor(monkeypatch):
     """Report a CUDA build of torch, so tests of NVIDIA behavior run the same on a ROCm host."""
@@ -318,6 +338,21 @@ def cuda_capability(monkeypatch, nvidia_vendor):
 
     def use(capability: tuple[int, int]) -> None:
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+
+    return use
+
+
+@pytest.fixture
+def cuda_total_memory(monkeypatch):
+    """Report a GPU with the given bytes of VRAM, e.g. ``use(24 << 30)``."""
+    import torch
+
+    def use(total_bytes: int) -> None:
+        if torch.cuda.is_available():
+            torch.cuda.init()  # torch's own start-up reads the real properties, so it runs first
+        monkeypatch.setattr(
+            torch.cuda, "get_device_properties", lambda device=None: SimpleNamespace(total_memory=total_bytes)
+        )
 
     return use
 
@@ -424,7 +459,81 @@ def exact_crops(monkeypatch):
 
 
 @pytest.fixture
+def ltx_model_fakes(monkeypatch, tmp_path):
+    """The LTX restore passes with fake models, on frames that carry their own marks: a non-zero
+    first red value is a frame with one mosaic (``factories.ltx_test_mosaic``), and a composited
+    frame gets the number of restored tracks as its first blue value. Every budget's speed profile
+    in ``tmp_path / "speed.json"`` has a rate, so no run on it starts with a speed test. Returns
+    the VRAM budget of every window decode and the stage bars."""
+    from factories import (
+        LTX_TEST_VAES, FakeLtxTransformer, MarkedFrameDetector, NullProgressBar, gpu_reading, ltx_test_mosaic,
+    )
+    from jasna.ltx import compose_pass, encode_pass, inference, restore, speed, vram_budget
+    from jasna.ltx import progress as ltx_progress
+    from jasna.ltx.camera import WINDOW_FRAMES
+
+    for budget in ("segment", "free VRAM"):
+        speed.save_rates(
+            tmp_path / "speed.json", speed.profile_key("Test GPU", "t", LTX_TEST_VAES, budget), {"denoise/window512": 4.0}
+        )
+    budgets = []
+    bars = []
+    mosaic = ltx_test_mosaic()
+
+    def decode(decoder, latent, free_bytes, generator, limit_cache):
+        budgets.append(free_bytes)
+        return torch.zeros(1, 3, WINDOW_FRAMES, 2, 2)
+
+    def composite(source, candidates, *, feather, projector):
+        out = source.clone()
+        out[2, 0, 0] = len(candidates)
+        return out
+
+    def bar(self, name, total, unit="frame", marks=None):
+        bars.append(NullProgressBar(total))
+        return bars[-1]
+
+    monkeypatch.setattr(
+        restore, "regions_per_frame", lambda frames, h, w: [[mosaic] if int(f[0, 0, 0]) else [] for f in frames]
+    )
+    monkeypatch.setattr(restore, "_SpeedTestMosaics", MarkedFrameDetector)
+    monkeypatch.setattr(encode_pass, "crop_to_canvas", lambda frame, crop, projector: torch.zeros(1))
+    monkeypatch.setattr(encode_pass, "vae_pixels", lambda canvases, device: torch.zeros(1))
+    monkeypatch.setattr(inference, "load_video_encoder", lambda path, device, encoder: lambda pixels: torch.zeros(1))
+    monkeypatch.setattr(inference, "load_video_decoder", lambda vae, tuned, device: object())
+    monkeypatch.setattr(inference, "TransformerSource", lambda path: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(inference, "LtxTransformer", FakeLtxTransformer)
+    monkeypatch.setattr(inference, "decode_latent", decode)
+    monkeypatch.setattr(compose_pass, "composite_frame", composite)
+    monkeypatch.setattr(ltx_progress.Progress, "bar", bar)
+    monkeypatch.setattr(vram_budget, "read_gpu_memory", lambda device: gpu_reading((3 << 30) + (123 << 20)))
+    monkeypatch.setattr(encode_pass, "read_gpu_memory", lambda device: gpu_reading((3 << 30) + (123 << 20)))
+    monkeypatch.setattr(inference, "read_gpu_memory", lambda device: gpu_reading((3 << 30) + (123 << 20)))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device: "Test GPU")
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda device: 5 << 20)
+    FakeLtxTransformer.seeds = []
+    return budgets, bars
+
+
+@pytest.fixture
 def cpu_gpu_memory(monkeypatch):
-    """A pipeline on the CPU, which has no GPU memory for the job to sample."""
+    """A pipeline on the CPU, which has no GPU memory for the job to sample and no GPU name."""
+    from factories import gpu_reading
+
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda _device: "Test GPU")
     monkeypatch.setattr("jasna.pipeline.device_used_bytes", lambda _device: 0)
     monkeypatch.setattr("jasna.pipeline.device_free_bytes", lambda _device: 0)
+    monkeypatch.setattr("jasna.ltx_job.read_gpu_memory", lambda _device: gpu_reading(0))
+    monkeypatch.setattr("jasna.pipeline.read_gpu_memory", lambda _device: gpu_reading(0))
+
+
+@pytest.fixture
+def memory_records(caplog):
+    """The memory records called ``name`` logged during the test, at any level."""
+    from factories import logged_memory_records
+    from jasna.gpu_memory import logger
+
+    caplog.set_level("DEBUG", logger=logger.name)
+    return lambda name: logged_memory_records(caplog, name)

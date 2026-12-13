@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import av
+import numpy as np
 import pytest
 import torch
 from av.video.reformatter import Colorspace as AvColorspace, ColorRange as AvColorRange
@@ -35,9 +36,11 @@ from jasna.media.video_encoder import (
 )
 
 from factories import (
+    decoded_audio,
     video_metadata,
     write_damaged_wma_source,
     write_double_adts_aac_source,
+    write_split_audio_edits_source,
     write_two_block_wma_source,
 )
 
@@ -304,11 +307,6 @@ class TestSharpening:
         assert eight_bit._cas.peak == 255.0
 
 class TestColorHandling:
-    @pytest.mark.parametrize("codec", ["hevc", "h264", "av1"])
-    def test_unsupported_color_range_raises(self, tmp_path, codec):
-        with pytest.raises(ValueError, match="Unsupported color space or color range"):
-            _make_encoder(tmp_path, codec=codec, color_range=AvColorRange.UNSPECIFIED)
-
     @pytest.mark.parametrize(
         ("color_space", "color_range", "expected"),
         [
@@ -348,6 +346,18 @@ def _emitted(order: EncodeOrder) -> list[tuple[object, int]]:
     return emitted
 
 
+def _paced(source_pts: list[int], frame_ticks: int) -> list[int]:
+    """The PTS ``source_pts`` leave an ``EncodeOrder`` with, for a video whose frames all last ``frame_ticks``."""
+    order = EncodeOrder(hold=4, pts_origin=0, frame_ticks=frame_ticks)
+    for index, pts in enumerate(source_pts):
+        order.push(index, pts)
+    return [pts for _frame, pts in _emitted(order)]
+
+
+def _steps(pts: list[int]) -> list[int]:
+    return [later - earlier for earlier, later in zip(pts, pts[1:])]
+
+
 class TestEncodeOrder:
     @pytest.mark.parametrize(
         "source_pts",
@@ -355,27 +365,72 @@ class TestEncodeOrder:
         ids=["in-order", "vc1-wmv-skipped-frames"],
     )
     def test_in_order_pts_pass_through_unchanged(self, source_pts):
-        order = EncodeOrder(hold=4, pts_origin=0)
+        order = EncodeOrder(hold=4, pts_origin=0, frame_ticks=None)
         for i, pts in enumerate(source_pts):
             order.push(f"f{i}", pts)
 
         assert [pts for _frame, pts in _emitted(order)] == source_pts
 
+    @pytest.mark.parametrize(
+        "source_pts",
+        [
+            [0, 1000, 2000, 2030, 4000, 5000, 6000, 7000],
+            [0, 1000, 1000, 2000, 4000, 5000, 6000, 7000],
+            [0, 1000, 1000, 2000, 3000, 5000, 6000, 7000],
+            [0, 1000, 3000, 3030, 4000, 5000, 6000, 7000],
+            [0, 1000, 2000, 4000, 5000, 6000, 7000, 8000],
+            [0, 970, 2040, 2990, 4010, 5030, 5960, 7000],
+        ],
+        ids=[
+            "stacked-then-a-hole", "repeated-then-a-hole-a-frame-on", "repeated-then-a-hole-two-frames-on",
+            "a-hole-then-stacked", "one-frame-missing", "jitter",
+        ],
+    )
+    def test_frames_of_a_constant_duration_video_come_out_evenly_paced(self, source_pts):
+        paced = _paced(source_pts, 1000)
+
+        assert all(980 <= step <= 1020 for step in _steps(paced))
+        assert abs(paced[-1] - source_pts[-1]) <= 1000
+
+    @pytest.mark.parametrize(
+        ("source_pts", "frame_ticks"),
+        [([1000 * i for i in range(10)], 1000), ([0, 1001, 2002, 3003, 4003, 5004, 6005], 1001)],
+        ids=["on-the-pace", "a-tick-of-rounding"],
+    )
+    def test_timestamps_on_the_pace_are_kept_as_they_are(self, source_pts, frame_ticks):
+        assert _paced(source_pts, frame_ticks) == source_pts
+
+    def test_the_even_pace_follows_timestamps_that_run_slightly_slower(self):
+        source_pts = [1003 * i for i in range(400)]
+
+        paced = _paced(source_pts, 1000)
+
+        assert all(1000 <= step <= 1004 for step in _steps(paced))
+        assert 0 <= source_pts[-1] - paced[-1] <= 200
+
+    def test_a_timestamp_far_off_the_pace_keeps_every_timestamp_from_there_on(self):
+        source_pts = [0, 1000, 2000, 2030, 4000, 9000, 10000, 10030, 12000]
+
+        paced = _paced(source_pts, 1000)
+
+        assert _steps(paced[:5]) == pytest.approx([1000] * 4, abs=20)
+        assert paced[5:] == source_pts[5:]
+
     def test_pts_origin_is_removed_from_fragment_timestamps(self):
-        order = EncodeOrder(hold=4, pts_origin=100)
+        order = EncodeOrder(hold=4, pts_origin=100, frame_ticks=None)
         order.push("frame", 110)
 
         assert order.pop(flush=True) == ("frame", 10)
 
     def test_repeated_pts_moves_up_by_one(self):
-        order = EncodeOrder(hold=4, pts_origin=0)
+        order = EncodeOrder(hold=4, pts_origin=0, frame_ticks=None)
         order.push("a", 5)
         order.push("b", 5)
 
         assert _emitted(order) == [("a", 5), ("b", 6)]
 
     def test_frames_wait_until_more_than_hold_are_buffered(self):
-        order = EncodeOrder(hold=ENCODE_BUFFER_SIZE // 2, pts_origin=0)
+        order = EncodeOrder(hold=ENCODE_BUFFER_SIZE // 2, pts_origin=0, frame_ticks=None)
         for i in range(ENCODE_BUFFER_SIZE // 2):
             order.push(f"f{i}", i)
         assert order.pop(flush=False) is None
@@ -385,14 +440,14 @@ class TestEncodeOrder:
         assert order.pop(flush=False) == ("f0", 0)
 
     def test_smallest_pts_pairs_with_oldest_frame(self):
-        order = EncodeOrder(hold=4, pts_origin=0)
+        order = EncodeOrder(hold=4, pts_origin=0, frame_ticks=None)
         for i, pts in enumerate([30, 10, 20, 40]):
             order.push(f"f{i}", pts)
 
         assert order.pop(flush=True) == ("f0", 10)
 
     def test_emitted_pts_stay_strictly_increasing_on_scrambled_source(self):
-        order = EncodeOrder(hold=ENCODE_BUFFER_SIZE // 2, pts_origin=0)
+        order = EncodeOrder(hold=ENCODE_BUFFER_SIZE // 2, pts_origin=0, frame_ticks=None)
         scrambled = [
             1761760, 1801800, 1841840, 1881880, 1801801, 1801803, 1801804,
             1801805, 1801802, 1801807, 1801808, 1801809, 1801806, 1801811,
@@ -503,6 +558,14 @@ class TestSourceStreamPump:
 
         with av.open(str(destination)) as result:
             assert sum(1 for _ in result.decode(audio=0)) > 1
+
+    def test_copy_plays_mov_audio_edits_once(self, tmp_path):
+        source = write_split_audio_edits_source(tmp_path / "edited.mov")
+        destination = tmp_path / "result.mp4"
+        with av.open(str(source)) as src, av.open(str(destination), "w") as dst:
+            _copier(src, dst, output_path=destination).drain()
+
+        assert np.array_equal(decoded_audio(destination), decoded_audio(source))
 
     def test_wma_frames_without_timestamps_transcode_to_mp4(self, tmp_path):
         source = write_two_block_wma_source(tmp_path)
@@ -693,6 +756,32 @@ class TestResolveEncoderOptions:
         assert "cq" not in options
         assert "maxrate" not in options
 
+    @pytest.mark.parametrize(
+        ("vendor", "codec", "split_encode", "settings", "mode"),
+        [
+            ("nvidia", "hevc", True, {}, "forced"),
+            ("nvidia", "av1", True, {}, "forced"),
+            ("nvidia", "hevc", True, {"split_encode_mode": 2}, "2"),
+            ("nvidia", "av1", True, {"split_encode_mode": "disabled"}, "disabled"),
+            ("nvidia", "hevc", False, {}, None),
+            ("nvidia", "h264", True, {}, None),
+            ("amd", "hevc", True, {}, None),
+            ("cpu", "hevc", True, {}, None),
+        ],
+    )
+    def test_split_encoding_reaches_only_nvenc_hevc_and_av1_unless_the_user_set_a_mode(
+        self, vendor, codec, split_encode, settings, mode
+    ):
+        from jasna.accelerator import AcceleratorVendor
+        from jasna.media.encoder_options import resolve_encoder_options
+
+        _, options = resolve_encoder_options(
+            AcceleratorVendor(vendor), codec, _fake_metadata(), settings, smart_fragment=False,
+            split_encode=split_encode,
+        )
+
+        assert options.get("split_encode_mode") == mode
+
 
 def _nvenc_options(codec="hevc", settings=None, *, width, height):
     from jasna.accelerator import AcceleratorVendor
@@ -812,6 +901,55 @@ def test_job_encoder_falls_back_to_the_cpu_when_the_gpu_cannot_encode(choice, gp
 
     with patch("jasna.media.video_encoder.gpu_encoder_failure", return_value=gpu_failure):
         assert resolve_job_encoder(custom, cq=24, codec="hevc", choice=choice, device="cuda:0") == expected
+
+
+def _encoder_warnings(caplog) -> list[str]:
+    return [record.getMessage() for record in caplog.records if record.name == "jasna.media.video_encoder"]
+
+
+def test_resolving_a_job_encoder_that_falls_back_logs_nothing(caplog):
+    from jasna.media.video_encoder import resolve_job_encoder
+
+    with (
+        caplog.at_level(logging.WARNING, logger="jasna.media.video_encoder"),
+        patch("jasna.media.video_encoder.gpu_encoder_failure", return_value="hevc_nvenc: no device"),
+    ):
+        resolve_job_encoder("rc-lookahead=8", cq=24, codec="hevc", choice="gpu", device="cuda:0")
+
+    assert _encoder_warnings(caplog) == []
+
+
+def test_a_job_that_falls_back_to_the_cpu_encoder_says_so_and_names_the_unused_settings(caplog):
+    from jasna.media.video_encoder import log_cpu_fallback
+
+    with (
+        caplog.at_level(logging.WARNING, logger="jasna.media.video_encoder"),
+        patch("jasna.media.video_encoder.gpu_encoder_failure", return_value="hevc_nvenc: no device"),
+    ):
+        log_cpu_fallback("rc-lookahead=8", codec="hevc", choice="gpu", device="cuda:0")
+
+    assert _encoder_warnings(caplog) == [
+        "The GPU video encoder cannot make HEVC video on this PC (hevc_nvenc: no device); Jasna encodes on the CPU "
+        "instead, which is slower",
+        "The custom encoder settings 'rc-lookahead=8' are for the GPU encoder; the CPU encoder does not use them",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("choice", "codec", "gpu_failure"),
+    [("gpu", "hevc", None), ("cpu", "hevc", "hevc_nvenc: no device"), ("gpu", "ffv1", "hevc_nvenc: no device")],
+    ids=["gpu-encoder-works", "cpu-chosen", "cpu-only-codec"],
+)
+def test_a_job_without_a_cpu_fallback_logs_no_fallback_warning(choice, codec, gpu_failure, caplog):
+    from jasna.media.video_encoder import log_cpu_fallback
+
+    with (
+        caplog.at_level(logging.WARNING, logger="jasna.media.video_encoder"),
+        patch("jasna.media.video_encoder.gpu_encoder_failure", return_value=gpu_failure),
+    ):
+        log_cpu_fallback("rc-lookahead=8", codec=codec, choice=choice, device="cuda:0")
+
+    assert _encoder_warnings(caplog) == []
 
 
 @pytest.mark.parametrize("codec", ["ffv1", "prores"])

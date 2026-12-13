@@ -5,7 +5,7 @@ import threading
 from collections import deque
 from fractions import Fraction
 from queue import Full, Queue
-from typing import Callable, Iterator, Literal, TypeVar
+from typing import Callable, Iterator, Literal, NamedTuple, TypeVar, get_args
 
 import av
 import torch
@@ -15,6 +15,7 @@ from av.video.reformatter import ColorRange as AvColorRange, VideoReformatter
 from jasna.accelerator import (
     AcceleratorVendor,
     current_stream,
+    limit_amf_to_gpu,
     new_event,
     new_stream,
     set_device,
@@ -23,7 +24,7 @@ from jasna.accelerator import (
 )
 from jasna.media.container_utils import demux_video, idle_decoder_threads, keyframe_seek_pts
 from jasna.media.deinterlace import Deinterlacer
-from jasna.media.probe import FieldOrder, VideoMetadata, resolve_video_start_pts
+from jasna.media.probe import NATIVE_420_FORMATS, FieldOrder, VideoMetadata, resolve_video_start_pts
 from jasna.media.cuda_kernel import create_stream, destroy_stream
 from jasna.media.yuv_to_rgb import YuvToRgbConverter
 from jasna.segments import format_timestamp
@@ -37,7 +38,7 @@ CORRUPT_PACKET_TOLERANCE = 10
 # - "auto":    NVIDIA tries VALI first and falls back to PyAV hwaccel, then PyAV
 #              software, when VALI cannot open or decode the first frame. AMD
 #              keeps its AMF -> software escalation.
-# - "vali":    VALI only; any failure raises (NVIDIA only).
+# - "vali":    VALI only; any failure raises.
 # - "pyav-hw": skip VALI, use the PyAV hwaccel path with its software fallback.
 # - "pyav-sw": force FFmpeg software decoding with GPU upload on every vendor.
 # PyAV's avcodec_find_decoder returns libdav1d for AV1, which carries no NVDEC
@@ -57,9 +58,26 @@ _CODECS_DECODED_IN_SOFTWARE_ON_NVIDIA = frozenset({"vc1"})
 DecodePath = Literal["vali", "pyav-hw", "pyav-sw"]
 
 
-def _decode_path(backend: DecodeBackendName, codec_name: str, vendor: AcceleratorVendor) -> DecodePath:
+def decode_backends(vendor: AcceleratorVendor | None) -> tuple[DecodeBackendName, ...]:
+    """The decoders that work on this GPU (all until it is known): VALI is NVIDIA only."""
+    if vendor in (None, AcceleratorVendor.NVIDIA):
+        return get_args(DecodeBackendName)
+    return ("auto", "pyav-hw", "pyav-sw")
+
+
+def _decode_path(
+    backend: DecodeBackendName, codec_name: str, pixel_format: str, vendor: AcceleratorVendor
+) -> DecodePath:
     """The decoder ``VideoReader`` opens first; "pyav-hw" is AMF on AMD, and a
-    failing VALI open under "auto" still falls back to "pyav-hw"."""
+    failing VALI open under "auto" still falls back to "pyav-hw". Hardware frames are
+    read as NV12 or P010, so other pixel formats decode in software unless VALI, which
+    checks its surface format, is forced."""
+    if backend not in decode_backends(vendor):
+        raise VideoDecodeError(
+            f"The {backend} decoder does not work on this GPU; use one of: {', '.join(decode_backends(vendor))}"
+        )
+    if backend != "vali" and pixel_format.lower() not in NATIVE_420_FORMATS:
+        return "pyav-sw"
     if backend != "auto":
         return backend
     if vendor is not AcceleratorVendor.NVIDIA:
@@ -193,6 +211,37 @@ def _device_plane(ptr: int, rows: int, columns: int, pitch: int, dtype: torch.dt
     return torch.as_tensor(plane, device=device)
 
 
+class _FrameLayout(NamedTuple):
+    width: int
+    height: int
+    pixel_format: str
+
+    def __str__(self) -> str:
+        return f"{self.width}x{self.height} {self.pixel_format}"
+
+
+def _hardware_frame_problem(
+    opened: _FrameLayout, first: _FrameLayout, frame: _FrameLayout, row_pitch: int
+) -> str | None:
+    """Why the planes of a hardware frame laid out as ``frame``, rows ``row_pitch`` bytes apart,
+    cannot be read as the ``opened`` video's; None when they can. A frame smaller than ``opened``
+    would be read past its end; one unlike the ``first`` frame means the picture changes midway
+    (joined recordings). Frames all larger than ``opened`` are read from their top-left corner."""
+    if frame != first:
+        return f"the picture changes from {first} to {frame} here, but Jasna needs one size and format for the whole video"
+    if frame.pixel_format != opened.pixel_format:
+        return f"its frames are {frame.pixel_format}, but the file reports {opened.pixel_format}"
+    if frame.width < opened.width or frame.height < opened.height:
+        return (
+            f"its frames are {frame.width}x{frame.height}, smaller than the "
+            f"{opened.width}x{opened.height} the file reports"
+        )
+    row_bytes = opened.width * (2 if opened.pixel_format == "p010le" else 1)
+    if row_pitch < row_bytes:
+        return f"its {frame} frame rows are {row_pitch} bytes apart, less than the {row_bytes} bytes of a row"
+    return None
+
+
 def _write_planes(slot: torch.Tensor, height: int, y: torch.Tensor, uv: torch.Tensor) -> None:
     slot[:height].copy_(y)
     slot[height:].copy_(uv)
@@ -278,6 +327,10 @@ def _rgb_batches(
         yield batch[: len(pts)], pts
 
 
+class _PrefetchThread(threading.Thread):
+    """Runs nothing but a ``BatchPrefetcher``'s batch generator."""
+
+
 class BatchPrefetcher:
     """Runs a batch generator on its own thread so decoding overlaps the consumer.
 
@@ -291,7 +344,7 @@ class BatchPrefetcher:
         self._device = device
         self._queue: Queue = Queue(maxsize=1)
         self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._produce, name="DecodePrefetch", daemon=True)
+        self._thread = _PrefetchThread(target=self._produce, name="DecodePrefetch", daemon=True)
         self._thread.start()
 
     def _produce(self) -> None:
@@ -540,22 +593,25 @@ class _PyAvFrameSource:
                 self.container = av.open(file, hwaccel=_cuda_hwaccel(device), metadata_errors="replace")
             else:
                 self.container = av.open(file, metadata_errors="replace")
-            self.video_stream = self.container.streams.video[0]
         except av.FFmpegError as e:
             raise VideoDecodeError(f"Failed to open {file}: {e}") from e
-
-        ctx = self.video_stream.codec_context
-        if software_only:
-            ctx.thread_type = "AUTO"
-        elif vendor is AcceleratorVendor.AMD:
-            self._setup_amf_decoder(ctx)
-        elif not ctx.is_hwaccel:
-            if vendor is AcceleratorVendor.NVIDIA:
-                self._setup_nvdec_decoder(ctx)
-            else:
-                # Definite software decode: let FFmpeg pick frame/slice threading.
-                # CUDA contexts must keep their default threading configuration.
+        try:
+            self.video_stream = self.container.streams.video[0]
+            ctx = self.video_stream.codec_context
+            if software_only:
                 ctx.thread_type = "AUTO"
+            elif vendor is AcceleratorVendor.AMD:
+                self._setup_amf_decoder(ctx)
+            elif not ctx.is_hwaccel:
+                if vendor is AcceleratorVendor.NVIDIA:
+                    self._setup_nvdec_decoder(ctx)
+                else:
+                    # Definite software decode: let FFmpeg pick frame/slice threading.
+                    # CUDA contexts must keep their default threading configuration.
+                    ctx.thread_type = "AUTO"
+        except BaseException:
+            self.container.close()
+            raise
         self.width = ctx.width
         self.height = ctx.height
         self._full_range = (
@@ -580,6 +636,7 @@ class _PyAvFrameSource:
             source_ctx.thread_type = "AUTO"
             log.info("AMF has no %s decoder; decoding %s on the CPU", self.metadata.codec_name, self.file)
             return
+        limit_amf_to_gpu(self.device)
         try:
             # Without an FFmpeg hwaccel the AMF decoder downloads each surface in
             # its own format. With one, FFmpeg 8.1 downloads 10-bit HEVC as NV12
@@ -772,13 +829,26 @@ class _PyAvFrameSource:
             self._raw_stream, self.stream = _create_blocking_cuda_stream(self.device)
         stream = self.stream
         height, width = self.height, self.width
+        opened = _FrameLayout(width, height, "p010le" if ten_bit else "nv12")
 
         def planes() -> Iterator[FramePlanes]:
             # A released NVDEC frame goes back to FFmpeg's pool for a later frame, so each one is
             # held until the reads queued on its planes have run.
             held: deque = deque()
+            first = None
             for frame in decoded:
-                y_plane, uv_plane = frame.planes
+                frame_planes = frame.planes
+                pixel_format = frame.format if frame.sw_format is None else frame.sw_format
+                layout = _FrameLayout(frame.width, frame.height, pixel_format.name)
+                if first is None:
+                    first = layout
+                problem = _hardware_frame_problem(
+                    opened, first, layout, min(plane.line_size for plane in frame_planes)
+                )
+                if problem is not None:
+                    position = _position_in_file(frame.pts, self.start_pts, self.video_stream.time_base)
+                    raise VideoDecodeError(f"Failed to decode {self.file}{position}: {problem}")
+                y_plane, uv_plane = frame_planes
                 yield (
                     _device_plane(y_plane.buffer_ptr, height, width, y_plane.line_size, dtype, self.device),
                     _device_plane(uv_plane.buffer_ptr, height // 2, width, uv_plane.line_size, dtype, self.device),
@@ -891,36 +961,33 @@ class VideoReader:
     def __enter__(self):
         current_stream(self.device)
         backend = self.decode_backend
-        path = _decode_path(backend, self.metadata.codec_name, self.vendor)
+        path = _decode_path(backend, self.metadata.codec_name, self.metadata.pixel_format, self.vendor)
         if self.field_order is not None:
             log.info("Deinterlacing %s (%s)", self.file, self.field_order)
         if path == "vali":
-            if self.vendor is AcceleratorVendor.NVIDIA:
-                try:
-                    self._source = _ValiFrameSource(
-                        self.file,
-                        self.batch_size,
-                        self.device,
-                        self.metadata,
-                        self.frame_stride,
-                        self.field_order,
-                    )
-                except (ImportError, RuntimeError, ValueError) as exc:
-                    if backend == "vali":
-                        raise VideoDecodeError(f"VALI cannot decode {self.file}: {exc}") from exc
-                    log.warning(
-                        "VALI cannot decode %s (codec %s): %s; falling back to PyAV",
-                        self.file,
-                        self.metadata.codec_name,
-                        exc,
-                    )
-                else:
-                    self.width = self._source.width
-                    self.height = self._source.height
-                    log.info("Using VALI NVDEC decoder for %s", self.file)
-                    return self
+            try:
+                self._source = _ValiFrameSource(
+                    self.file,
+                    self.batch_size,
+                    self.device,
+                    self.metadata,
+                    self.frame_stride,
+                    self.field_order,
+                )
+            except (ImportError, RuntimeError, ValueError) as exc:
+                if backend == "vali":
+                    raise VideoDecodeError(f"VALI cannot decode {self.file}: {exc}") from exc
+                log.warning(
+                    "VALI cannot decode %s (codec %s): %s; falling back to PyAV",
+                    self.file,
+                    self.metadata.codec_name,
+                    exc,
+                )
             else:
-                raise VideoDecodeError("The VALI decode backend requires an NVIDIA device")
+                self.width = self._source.width
+                self.height = self._source.height
+                log.info("Using VALI NVDEC decoder for %s", self.file)
+                return self
         self._source = _PyAvFrameSource(
             self.file,
             self.batch_size,
@@ -959,11 +1026,12 @@ class VideoReader:
         # With seek_ts, strided selection re-anchors at the first decoded frame
         # after the seek instead of the start of the file: sample phase is only
         # stable relative to the seek target.
-        if self.vendor is not AcceleratorVendor.AMD:
+        if self.vendor is not AcceleratorVendor.AMD or isinstance(threading.current_thread(), _PrefetchThread):
             yield from self._source.frames(seek_ts)
             return
         # AMD decodes on the CPU (AMF downloads every surface), so decode on a
-        # thread of its own instead of between the consumer's batches.
+        # thread of its own instead of between the consumer's batches. A caller
+        # that reads through its own BatchPrefetcher is on such a thread already.
         self._close_prefetcher()
         prefetcher = BatchPrefetcher(self._source.frames(seek_ts), self.device)
         self._prefetcher = prefetcher

@@ -15,25 +15,32 @@ from pathlib import Path
 
 import av
 import numpy as np
+import psutil
 import pytest
 import torch
 
+from conftest import requires_gpu
 from jasna.accelerator import AcceleratorVendor, is_nvidia_device, vendor_for_device
 from jasna.media.probe import get_video_meta_data
 from jasna.media.audio_utils import needs_audio_reencode
+from jasna.media.encoder_options import resolve_encoder_options
 from jasna.media.splice import probe_keyframes
 from jasna.media.video_decoder import VideoReader
+from jasna.media import video_encoder as video_encoder_module
 from jasna.media.video_encoder import VideoEncoder
 from jasna.os_utils import resolve_executable
+from jasna.smart_render import fragment_encoder_that_opens
 
 from factories import (
     creation_times,
+    decoded_audio,
+    video_frame_times,
     write_dated_source,
     write_non_utf8_metadata_source,
     write_unknown_codec_audio_source,
 )
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+pytestmark = requires_gpu
 
 DEVICE = torch.device("cuda:0")
 # AMF encodes HEVC only from 384 px wide and AV1 from 320 px (R9700); NVENC takes less.
@@ -302,9 +309,8 @@ def test_color_tags_and_frame_count(tmp_path):
         assert v.codec_context.name == "hevc"
         assert v.codec_tag == "hvc1"
         assert int(v.codec_context.color_range) == 1  # tv/mpeg
-        assert int(v.codec_context.colorspace) == 1  # bt709
-        assert int(v.codec_context.color_primaries) == 1
-        assert int(v.codec_context.color_trc) == 1
+        # The untagged source is SD, so it reads and is tagged as BT.601.
+        assert (int(v.codec_context.colorspace), int(v.codec_context.color_primaries), int(v.codec_context.color_trc)) == (6, 6, 6)
         n = sum(1 for _ in c.decode(v))
         assert n == 24
 
@@ -495,11 +501,7 @@ def test_count_only_stereo_pcm_copies_to_mp4_with_explicit_layout(tmp_path):
     dst = tmp_path / "out.mp4"
 
     with av.open(str(src)) as container:
-        audio = container.streams.audio[0]
-        assert audio.codec_context.layout.name == "2 channels"
-        source_samples = np.concatenate(
-            [frame.to_ndarray() for frame in container.decode(audio)], axis=1
-        )
+        assert container.streams.audio[0].codec_context.layout.name == "2 channels"
 
     _transcode(src, dst, codec="h264")
 
@@ -507,11 +509,8 @@ def test_count_only_stereo_pcm_copies_to_mp4_with_explicit_layout(tmp_path):
         audio = container.streams.audio[0]
         assert audio.codec_context.name == "pcm_s16le"
         assert audio.codec_context.layout.name == "stereo"
-        output_samples = np.concatenate(
-            [frame.to_ndarray() for frame in container.decode(audio)], axis=1
-        )
 
-    assert np.array_equal(output_samples, source_samples)
+    assert np.array_equal(decoded_audio(dst), decoded_audio(src))
     data = dst.read_bytes()
     assert data.index(b"moov") < data.index(b"mdat")
 
@@ -760,17 +759,9 @@ def test_video_pts_deltas_passthrough(tmp_path):
     dst = tmp_path / "out.mp4"
     _transcode(src, dst)
 
-    def _pts(path):
-        with av.open(str(path)) as c:
-            v = c.streams.video[0]
-            values = sorted(p.pts for p in c.demux(v) if p.pts is not None)
-            return [(p - values[0], v.time_base) for p in values]
-
-    src_pts = _pts(src)
-    dst_pts = _pts(dst)
-    assert len(src_pts) == len(dst_pts)
-    src_seconds = [float(p * tb) for p, tb in src_pts]
-    dst_seconds = [float(p * tb) for p, tb in dst_pts]
+    src_seconds = [float(time) for time in video_frame_times(src)]
+    dst_seconds = [float(time) for time in video_frame_times(dst)]
+    assert len(src_seconds) == len(dst_seconds)
     assert src_seconds == pytest.approx(dst_seconds, abs=1e-6)
 
 
@@ -816,6 +807,32 @@ def test_b_frame_h264_encode_of_a_mid_gop_cut_keeps_only_the_shown_frames(tmp_pa
     assert decoded_pts == shown_pts
     with av.open(str(dst)) as container:
         assert sum(1 for _ in container.decode(video=0)) == len(shown_pts)
+
+
+def test_a_fragment_encoder_asked_for_b_frames_the_gpu_cannot_make_encodes_without_them(tmp_path):
+    # #975: AMF on a Radeon refused the source's B-frames only when the encoder opened, after hours of LTX.
+    src = _make_source(tmp_path, "src.mp4", acodec=None)
+    metadata = get_video_meta_data(str(src))
+    vendor = vendor_for_device(DEVICE)
+    spec, options = resolve_encoder_options(vendor, "h264", metadata, {}, smart_fragment=True)
+    # More consecutive B-frames than any GPU H.264 encoder makes (NVENC at most 7, AMF 3).
+    spec, options = fragment_encoder_that_opens(DEVICE, vendor, metadata, (spec, {**options, "bf": "16"}))
+    dst = tmp_path / "fragment.nut"
+
+    with (
+        VideoReader(str(src), batch_size=4, device=DEVICE, metadata=metadata, deinterlace="off") as reader,
+        VideoEncoder(
+            str(dst), device=DEVICE, encoder_vendor=vendor, metadata=metadata, codec="h264",
+            encoder_settings={}, smart_fragment=True, resolved=(spec, options),
+        ) as encoder,
+    ):
+        for frames, pts_list in reader.frames():
+            for index, pts in enumerate(pts_list):
+                encoder.encode(frames[index], pts)
+
+    assert options["bf"] == "0"
+    with av.open(str(dst)) as container:
+        assert sum(1 for _ in container.decode(video=0)) == metadata.num_frames
 
 
 def test_zero_frame_job_closes_without_writing_an_output(tmp_path):
@@ -885,9 +902,8 @@ def test_codec_smoke_matrix(tmp_path, codec, suffix, require_codec):
         assert ctx.codec.canonical_name == name
         assert ctx.pix_fmt == pix_fmt
         assert int(ctx.color_range) == 1  # tv/mpeg
-        assert int(ctx.colorspace) == 1  # bt709
-        assert int(ctx.color_primaries) == 1
-        assert int(ctx.color_trc) == 1
+        # The untagged source is SD, so it reads and is tagged as BT.601.
+        assert (int(ctx.colorspace), int(ctx.color_primaries), int(ctx.color_trc)) == (6, 6, 6)
         assert ctx.profile == profile
 
         frames = [f for p in c.demux(v) for f in p.decode()]
@@ -1005,6 +1021,7 @@ def test_cpu_encoder_writes_the_frames_it_was_given(tmp_path, codec, suffix):
         assert {"hevc": b"x265", "h264": b"x264"}[codec] in dst.read_bytes()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="PyTorch has no expandable segments on Windows")
 def test_gpu_encoder_test_fails_on_memory_nvenc_cannot_register():
     """PyTorch's expandable segments give NVENC device memory it cannot register (#509), so a job
     with them encodes on the CPU instead of failing at its first frame."""
@@ -1053,3 +1070,43 @@ def test_ffv1_keeps_every_pixel_of_the_converted_frames(tmp_path):
 
     # x264 at QP 0 is lossless too, so both files hold the exact YUV frames Jasna converted.
     assert [p.tobytes() for p in planes(outputs["ffv1"])] == [p.tobytes() for p in planes(outputs["h264"])]
+
+
+def _open_paths() -> set[str]:
+    return {Path(file.path).resolve().as_posix() for file in psutil.Process().open_files()}
+
+
+def test_encoder_closes_the_source_when_the_output_cannot_be_opened(tmp_path, monkeypatch):
+    src = _make_source(tmp_path, "leak_src.mp4", acodec=None)
+    open_container = av.open
+
+    def no_output(file, mode="r", **kwargs):
+        if mode == "w":
+            raise OSError("disk full")
+        return open_container(file, mode, **kwargs)
+
+    monkeypatch.setattr(av, "open", no_output)
+    encoder = VideoEncoder(
+        str(tmp_path / "out.mkv"), device=DEVICE, encoder_vendor=AcceleratorVendor.CPU,
+        metadata=get_video_meta_data(str(src)), codec="h264", encoder_settings={},
+    )
+    with pytest.raises(OSError, match="disk full"), encoder:
+        pass
+    assert src.resolve().as_posix() not in _open_paths()
+
+
+def test_encoder_closes_the_output_when_its_conversion_cannot_start(tmp_path, monkeypatch):
+    src = _make_source(tmp_path, "leak_src.mp4", acodec=None)
+    dst = tmp_path / "out.mkv"
+
+    def no_stream(_device):
+        raise RuntimeError("no stream")
+
+    monkeypatch.setattr(video_encoder_module, "new_stream", no_stream)
+    encoder = VideoEncoder(
+        str(dst), device=DEVICE, encoder_vendor=AcceleratorVendor.CPU,
+        metadata=get_video_meta_data(str(src)), codec="h264", encoder_settings={},
+    )
+    with pytest.raises(RuntimeError, match="no stream"), encoder:
+        pass
+    assert not {src.resolve().as_posix(), dst.resolve().as_posix()} & _open_paths()

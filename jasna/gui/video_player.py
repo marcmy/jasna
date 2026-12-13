@@ -14,7 +14,7 @@ from tkinter import TclError, filedialog, messagebox
 
 from jasna.gui import scaling
 from jasna.gui.components import grab_modal
-from jasna.gui.locales import t
+from jasna.locales import t
 from jasna.gui.models import AppSettings
 from jasna.gui.player_preferences import PlayerPreferences
 from jasna.gui.player_settings_card import PlayerSettingsCard

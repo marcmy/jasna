@@ -13,9 +13,8 @@ from torch.nn import functional as F
 
 from factories import RecordingWriter, make_pipeline, session_config, video_metadata
 from jasna.media.frame_rate import FrameRateRetarget
-from jasna.media.splice import SmartRenderCompatibilityError
 from jasna.models.span import SPAN_BLOCKS, Span
-from jasna.session_factory import UPSCALE_RTX_NEEDS_NVIDIA, build_restoration_session, splice_source
+from jasna.session_factory import UPSCALE_RTX_NEEDS_NVIDIA, upscale_model_unavailable_reason
 from jasna.settings_tag import job_settings
 from jasna.upscale import FrameUpscaleWriter, finish_frame, upscaled_metadata, upscaled_size
 from jasna.upscale.dlss5 import (
@@ -144,7 +143,7 @@ def test_an_upscaling_job_encodes_at_the_upscaled_size_and_upscales_every_frame(
 
     encoder = pipeline._video_encoder(metadata, pipeline._resolve_frame_rate(metadata), {"output": {}})
     with patch("jasna.pipeline.build_frame_upscaler", return_value=_NearestUpscaler()):
-        pipeline._frame_writer(inner, metadata).write(torch.zeros(3, 540, 960, dtype=torch.uint8), 0)
+        pipeline._frame_writer(inner, metadata, None).write(torch.zeros(3, 540, 960, dtype=torch.uint8), 0)
 
     assert (encoder.metadata.video_width, encoder.metadata.video_height) == (1920, 1080)
     assert _shapes(inner) == [((3, 1080, 1920), 0)]
@@ -156,23 +155,24 @@ def test_a_video_already_at_the_target_height_is_not_upscaled():
     metadata = video_metadata(video_width=1920, video_height=1080)
     inner = RecordingWriter()
 
-    assert pipeline._frame_writer(inner, metadata) is inner
+    assert pipeline._frame_writer(inner, metadata, None) is inner
 
 
-def test_smart_rendering_is_refused_with_upscaling():
-    with pytest.raises(SmartRenderCompatibilityError, match="upscaling"):
-        splice_source(session_config(upscale_model="span"), Path("in.mp4"), Path("out.mp4"))
-
-
-def test_an_amd_session_refuses_rtx_upscaling():
+@pytest.mark.parametrize(
+    ("vendor", "model", "reason"),
+    [
+        ("amd", "rtx-super-res", UPSCALE_RTX_NEEDS_NVIDIA),
+        ("cpu", "span", "Upscaling needs a GPU"),
+        ("cpu", "rtx-super-res", "Upscaling needs a GPU"),
+        ("amd", "realplksr", None),
+        ("nvidia", "rtx-super-res", None),
+    ],
+)
+def test_an_upscaler_the_gpu_cannot_run_names_the_cause(vendor, model, reason):
     from jasna.accelerator import AcceleratorVendor
 
-    with (
-        patch("jasna.accelerator.vendor_for_device", return_value=AcceleratorVendor.AMD),
-        patch("jasna.accelerator.log_amd_backend"),
-        pytest.raises(ValueError, match=UPSCALE_RTX_NEEDS_NVIDIA),
-    ):
-        build_restoration_session(session_config(upscale_model="rtx-super-res"), log_callback=None)
+    with patch("jasna.accelerator.vendor_for_device", return_value=AcceleratorVendor(vendor)):
+        assert upscale_model_unavailable_reason(torch.device("cuda", 0), model) == reason
 
 
 @pytest.mark.parametrize(
@@ -192,7 +192,7 @@ def test_the_settings_tag_records_the_upscaling(overrides, recorded):
     settings = job_settings(
         session_config(**overrides), models=frozenset({"basicvsrpp"}), segments=None,
         vr=VrModeResolution("auto", "off", "", 16 / 9, "raw"), ltx_weights=None, ltx_large_canvas=None,
-        frame_rate=FrameRateRetarget(Fraction(24), Fraction(24)), deinterlace="off",
+        basicvsrpp_tensorrt=False, frame_rate=FrameRateRetarget(Fraction(24), Fraction(24)), deinterlace="off",
     )
 
     assert settings["output"]["upscale"] == recorded
@@ -553,20 +553,24 @@ def test_a_runtime_file_that_fails_to_extract_is_not_left_as_installed(tmp_path)
 def test_the_dlss5_download_installs_only_the_runtime_of_the_expected_release(monkeypatch, tmp_path, matches):
     import hashlib
     import io
+    import urllib.request
+    import urllib.response
 
     from jasna.upscale import dlss5
 
     release = _release_zip(tmp_path / "release.zip")
     expected = hashlib.sha256(release if matches else b"another release").hexdigest()
     monkeypatch.setattr(dlss5, "DLSS5_RELEASE_SHA256", expected)
-    monkeypatch.setattr(dlss5.urllib.request, "urlopen", lambda url, **kwargs: io.BytesIO(release))
+    monkeypatch.setattr(
+        urllib.request, "urlopen", lambda request, **kwargs: urllib.response.addinfourl(io.BytesIO(release), {}, request.full_url, 200)
+    )
     runtime = tmp_path / "dlss5"
     progress = []
 
     if matches:
         dlss5.download_dlss5_runtime(runtime, lambda done, total: progress.append(done))
     else:
-        with pytest.raises(RuntimeError, match="does not match"):
+        with pytest.raises(RuntimeError, match="checksum mismatch.*extract the files of its bin/runtime/ folder"):
             dlss5.download_dlss5_runtime(runtime, lambda done, total: progress.append(done))
 
     installed = sorted(path.name for path in runtime.iterdir())

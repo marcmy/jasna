@@ -8,6 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from jasna._frozen import is_frozen
+from jasna.os_utils import install_dir
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +21,7 @@ def model_weights_dir() -> Path:
     workflows keep working.
     """
     if is_frozen():
-        return Path(sys.executable).parent / "model_weights"
+        return install_dir() / "model_weights"
     return Path("model_weights")
 
 
@@ -150,6 +151,30 @@ BASICVSRPP_UPSAMPLE_BATCH = 30
 BASICVSRPP_PREPROCESS_BATCH = 60
 
 
+BASICVSRPP_TENSORRT_MIN_VRAM_BYTES = 4 * 1024**3
+
+
+def basicvsrpp_runs_on_tensorrt(*, requested: bool, nvidia: bool, fp16: bool, total_vram_bytes: int) -> bool:
+    """The one rule for running BasicVSR++ through TensorRT sub-engines instead of PyTorch: when
+    asked for, on a usable NVIDIA GPU with at least 4 GiB of VRAM, in fp16 (fp32 engines are not built)."""
+    return requested and nvidia and fp16 and total_vram_bytes >= BASICVSRPP_TENSORRT_MIN_VRAM_BYTES
+
+
+def basicvsrpp_tensorrt_on_device(device, *, requested: bool, fp16: bool) -> bool:
+    """``basicvsrpp_runs_on_tensorrt`` for ``device`` (a torch device or its name)."""
+    import torch
+
+    from jasna.accelerator import is_nvidia_device
+
+    nvidia = is_nvidia_device(device) and torch.cuda.is_available()
+    return basicvsrpp_runs_on_tensorrt(
+        requested=requested,
+        nvidia=nvidia,
+        fp16=fp16,
+        total_vram_bytes=torch.cuda.get_device_properties(device).total_memory if nvidia else 0,
+    )
+
+
 def basicvsrpp_sub_engine_dir(model_weights_path: str) -> str:
     stem = os.path.splitext(os.path.basename(model_weights_path))[0]
     return os.path.join(os.path.dirname(model_weights_path), f"{stem}_sub_engines")
@@ -176,8 +201,13 @@ def all_basicvsrpp_sub_engines_exist(model_weights_path: str, fp16: bool, gpu: s
                for p in get_basicvsrpp_sub_engine_paths(model_weights_path, fp16, gpu).values())
 
 
+def engine_exports_verified() -> bool:
+    """Engine exports are verified before loading in Linux release builds."""
+    return sys.platform == "linux" and is_frozen()
+
+
 def basicvsrpp_sub_engine_exists(path: str) -> bool:
-    if sys.platform == "linux" and is_frozen():
+    if engine_exports_verified():
         from jasna.protection.export_cache import available
         return available(path)
     return os.path.isfile(path)

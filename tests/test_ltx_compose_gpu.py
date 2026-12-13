@@ -7,12 +7,14 @@ import numpy as np
 import pytest
 import torch
 
+from conftest import requires_gpu
 from factories import NullProgressBar, track_plan
 from jasna.ltx.compose import masked_median
 from jasna.ltx.resume_files import LatentStore
 from jasna.media.cuda_kernel import has_precompiled_kernels
+from jasna.memory_costs import GPU_WINDOWS_MIN_FREE
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+pytestmark = requires_gpu
 
 
 def _latents(directory, count: int):
@@ -82,6 +84,7 @@ def test_compose_span_reads_and_decodes_on_threads_of_their_own_below_the_frame_
         span, [[plan]], None, [_latents(tmp_path, 1)], [LatentStore(tmp_path, "reference")], frame_h=64, batch_size=6,
         budget=lambda canvas: 0, device=device, bar=NullProgressBar(), cancel=threading.Event(), super_res=None,
         projector=None,
+        decode_stream=torch.cuda.Stream(device), frame_stream=torch.cuda.Stream(device, priority=-1),
     )
     assert reads == [False]
     assert decodes == [(False, 0)]
@@ -93,14 +96,14 @@ def test_decoded_windows_stay_on_the_gpu_from_a_roomy_decode_budget_on(monkeypat
 
     device = torch.device("cuda")
     monkeypatch.setattr(
-        inference, "decode_latent", lambda decoder, latent, free_bytes, generator: torch.zeros(1, 3, 6, 4, 4, device=device)
+        inference, "decode_latent", lambda decoder, latent, free_bytes, generator, limit_cache: torch.zeros(1, 3, 6, 4, 4, device=device)
     )
 
     def decoded(free_bytes):
         return compose_pass._decode_window(None, torch.zeros(1, 128, 1, 1, 1), 0, 512, lambda canvas: free_bytes, device)
 
-    assert decoded(inference.GPU_WINDOWS_MIN_FREE_BYTES).is_cuda
-    assert decoded(inference.GPU_WINDOWS_MIN_FREE_BYTES - 1).is_cpu
+    assert decoded(GPU_WINDOWS_MIN_FREE.bytes).is_cuda
+    assert decoded(GPU_WINDOWS_MIN_FREE.bytes - 1).is_cpu
 
 
 @pytest.mark.parametrize("roomy", [False, True], ids=["host-memory windows", "gpu windows"])
@@ -111,9 +114,9 @@ def test_frames_take_decoded_windows_without_waiting_for_the_gpu(monkeypatch, tm
 
     device = torch.device("cuda")
     monkeypatch.setattr(
-        inference, "decode_latent", lambda decoder, latent, free_bytes, generator: torch.zeros(1, 3, 6, 4, 4, device=device)
+        inference, "decode_latent", lambda decoder, latent, free_bytes, generator, limit_cache: torch.zeros(1, 3, 6, 4, 4, device=device)
     )
-    budget = inference.GPU_WINDOWS_MIN_FREE_BYTES if roomy else 1
+    budget = GPU_WINDOWS_MIN_FREE.bytes if roomy else 1
     crop = CropFrame((0, 0, 4, 4), (4, 4), (0, 0, 0, 0))
     plan = track_plan([Window(0, 0, 0, 6, (crop,) * 6)])
     canvases = []
@@ -269,6 +272,18 @@ def compositing_caches_released():
     for cached in (compose._gaussian_band, compose._gaussian, compose._area_weights, blending.ellipse_row_reach):
         cached.cache_clear()
     torch.cuda.empty_cache()
+
+
+def test_4k_blur_band_needs_no_second_full_matrix(compositing_caches_released):
+    from jasna.ltx import compose
+    from jasna.ltx.camera import feather_pixels
+
+    device = torch.device("cuda")
+    compose._gaussian_band.cache_clear()
+    before = torch.cuda.memory_allocated(device)
+    torch.cuda.reset_peak_memory_stats(device)
+    band = compose._gaussian_band(feather_pixels(2160), 4096, device)
+    assert torch.cuda.max_memory_allocated(device) - before < 2 * band.nbytes
 
 
 @pytest.mark.skipif(

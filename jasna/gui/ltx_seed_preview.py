@@ -19,17 +19,28 @@ from pathlib import Path
 
 import torch
 
-from jasna.accelerator import device_free_bytes, release_blas_workspaces
+from jasna.accelerator import release_blas_workspaces
+from jasna.gpu_memory import log_memory_decision, read_gpu_memory
 from jasna.gui.models import AppSettings
 from jasna.gui.preview_frames import preview_image
 from jasna.gui.queues import CommandWorker, drain
-from jasna.gui.video_session import SessionCache, build_preview_pipeline, build_video_session, video_session_key
+from jasna.gui.video_session import (
+    GUI_DEVICE,
+    SessionCache,
+    build_preview_pipeline,
+    build_video_session,
+    video_session_key,
+)
+from jasna.job_resume import plan_settings
+from jasna.ltx_job import ltx_segment_render, ltx_span
 from jasna.media.probe import VideoMetadata
 from jasna.media.splice import KeyframeIndex, segment_render_span
+from jasna.memory_costs import SEED_PREVIEW_DECODE_HEADROOM
 from jasna.os_utils import make_scratch_folder
 from jasna.segments import SegmentRange, SegmentRestoration
+from jasna.session_config import SessionConfig
+from jasna.smart_render import resolve_fragment_encoder, span_frames
 
-DECODE_HEADROOM_BYTES = 2 << 30
 JPEG_QUALITY = 95
 
 
@@ -96,17 +107,10 @@ class SeedFrameWriter:
         pass
 
 
-def prepared_key(segment: SegmentRange, settings: AppSettings) -> tuple:
-    """What a range's plan and reference latents depend on (not the seed)."""
-    return (
-        segment.start,
-        segment.end,
-        video_session_key(settings),
-        settings.vr_mode,
-        settings.vr_projection,
-        settings.ltx_large_canvas,
-        settings.ltx_overlap,
-    )
+def prepared_key(segment: SegmentRange, settings: AppSettings, config: SessionConfig) -> tuple:
+    """What a range's plan and reference latents depend on (not the seed): the range, the
+    restoration session of ``settings`` and the plan settings of their ``config``."""
+    return (segment.start, segment.end, video_session_key(settings), *plan_settings(config).values())
 
 
 class SeedRenderer:
@@ -125,6 +129,16 @@ class SeedRenderer:
         self._runtime = None
         self._runs = 0
 
+    def job_fragment_encoder(self, settings: AppSettings):
+        """The spec and options of the fragment encoder in the range job of ``settings``: in
+        the source codec and matched to the source stream, whatever codec the output menu shows."""
+        from jasna.gui.processor import job_config
+        from jasna.media.splice import canonical_codec
+        from jasna.segment_job import segment_job_config
+
+        config = segment_job_config(job_config(settings), canonical_codec(self.metadata.codec_name))
+        return resolve_fragment_encoder(config, self.metadata, self.index)[1]
+
     def render(
         self,
         segment: SegmentRange,
@@ -142,11 +156,11 @@ class SeedRenderer:
         from jasna.ltx.resume_files import final_stores
         from jasna.ltx.inference import ModelRuntime
 
-        settings = replace(settings, restoration_model="ltx")
         seeded = replace(segment, restoration=SegmentRestoration("ltx", int(seed)))
         session = self._sessions.get(settings, lambda: build_video_session(settings, log=lambda _msg: None))
         pipeline = build_preview_pipeline(settings, session, self.path, self.metadata, segments=(seeded,))
-        render = pipeline.ltx_segment_render(self.metadata)
+        # A preview encodes nothing; the range job's fragment encoder shapes the canvas above 4K.
+        render = ltx_segment_render(pipeline.ltx_video(), self.metadata, lambda: self.job_fragment_encoder(settings))
         if self._runtime is None or self._runtime.files != render.files:
             self._drop_runtime()
             self._runtime = ModelRuntime(render.files, render.device, cancel)
@@ -156,22 +170,21 @@ class SeedRenderer:
         run_dir = self._temp / f"run-{self._runs}"
         run_dir.mkdir()
         writer = writer_for(run_dir, span.effect_ranges[0], pipeline.vr_resolution.resolved)
-        ltx_span = pipeline.ltx_span(self.metadata, self.index, span, (seeded,), lambda: writer)
-        frames = round((span.end_pts - span.start_pts) * self.index.time_base * self.metadata.video_fps)
-        progress = Progress(frames, disable=True, writer_adds_frame_work=False, report=report)
+        preview_span = ltx_span(pipeline.decoded_frames, self.metadata, self.index, span, (seeded,), lambda: writer)
+        progress = Progress(span_frames(span, self.index, self.metadata), disable=True, writer_adds_frame_work=False, report=report)
 
-        key = prepared_key(segment, settings)
+        key = prepared_key(segment, settings, pipeline.config)
         prepared = self._prepared.get(key)
         if prepared is None:
             directory = self._temp / f"prepared-{self._runs}"
             directory.mkdir()
             (prepared,) = prepare_spans(
-                [ltx_span], render, directory, progress=progress, cancel=cancel, runtime=self._runtime
+                [preview_span], render, directory, progress=progress, cancel=cancel, runtime=self._runtime
             )
             self._prepared[key] = prepared
         else:
             progress.skip("scan", "encode")
-        prepared = PreparedSpan(ltx_span, prepared.plans, prepared.references)
+        prepared = PreparedSpan(preview_span, prepared.plans, prepared.references)
         finals = final_stores([prepared], run_dir)
         decoder = None
         if prepared.windows:
@@ -181,10 +194,17 @@ class SeedRenderer:
                 self._transformer = self._runtime.load_transformer()
                 self._transformer_path = render.files.transformer
             denoise_spans([prepared], finals, self._transformer, keep_references=True, progress=progress, cancel=cancel)
-            decode_bytes = render.budget(prepared.largest_canvas) + DECODE_HEADROOM_BYTES
-            if device_free_bytes(render.device) < decode_bytes:
+            budget = render.budget(prepared.largest_canvas)
+            reading = read_gpu_memory(render.device)
+            drops = reading.usable < budget + SEED_PREVIEW_DECODE_HEADROOM.bytes
+            log_memory_decision("seed preview transformer", "dropped" if drops else "kept", **reading.figures(),
+                                budget=budget, headroom=SEED_PREVIEW_DECODE_HEADROOM.bytes)
+            if drops:
                 self._drop_transformer()
-            progress.begin("compose")
+        else:
+            progress.skip("denoise")
+        progress.begin("compose")
+        if prepared.windows:
             decoder = self._runtime.load_decoder()
         try:
             compose_spans([prepared], finals, decoder, render, progress=progress, cancel=cancel)
@@ -296,7 +316,7 @@ class LtxSeedPreviewWorker(CommandWorker):
                                 directory,
                                 effect,
                                 self.metadata,
-                                lut_applier(command.settings.lut_path, torch.device("cuda:0")),
+                                lut_applier(command.settings.lut_path, torch.device(GUI_DEVICE)),
                                 stereo,
                             ),
                             report=lambda fraction, eta, stage: self.events.put(

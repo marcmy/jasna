@@ -34,7 +34,7 @@ jasna --input input.mp4 --output output.mkv --detection-model rfdetr-v6
 
 | | **BasicVSR++**（デフォルト） | **LTX** |
 | --- | --- | --- |
-| 速度 | 速い | かなり遅い（動画 1 分あたり数分） |
+| 速度 | 速い | 遅い（動画と GPU によります） |
 | 品質 | 良い | より精細で自然 |
 | GPU | 対応するすべての GPU | NVIDIA または対応 AMD GPU（Windows の AMD LTX はベータ版） |
 | 料金 | 無料 | 支援者向け（[プロジェクトを支援する](../../README.ja.md#プロジェクトを支援する)） |
@@ -54,8 +54,9 @@ jasna --input input.mp4 --output output.mkv --restoration-model-name ltx
   [プロジェクトを支援する](../../README.ja.md#プロジェクトを支援する)を参照）。ない場合、アプリでは
   代わりに**お試しモード**を選べます（下記参照）。CLI はエラーで止まります。
 - **GPU**: NVIDIA RTX 30、40、50 シリーズ。RTX 20 シリーズも動くはずですが、
-  検証したのは RTX 2080 Ti だけです。GTX 16 シリーズも動きますが、とても遅いです。AMD Radeon
-  RX 7000/9000 と Radeon AI PRO R9700 は Linux で動作し、Windows の AMD は
+  検証したのは RTX 2080 Ti だけです。GTX 16 シリーズも動きますが、とても遅いです。
+  DGX Spark（GB10、Ubuntu 24.04）では `linux-arm64-nvidia` 版で LTX を使えます。
+  AMD Radeon RX 7000/9000 と Radeon AI PRO R9700 は Linux で動作し、Windows の AMD は
   **ベータ版**です。AMD 内蔵 GPU は未検証です。
   [AMD GPU の表](../../README.ja.md#必要なもの)をご覧ください。
 - **VRAM**: 最低 6 GB。VRAM が多いほど速くなります。少ないカードではモデルの
@@ -70,7 +71,7 @@ jasna --input input.mp4 --output output.mkv --restoration-model-name ltx
   | --- | ---: |
   | 標準画質（デフォルト） | 約 15 GB |
   | 高速モード | 約 9 GB |
-  | 基本画質・良好画質・高画質・最高画質・以前のモデル（追加） | それぞれさらに約 13 GB |
+  | 良好画質・v1 モデル（追加） | それぞれさらに約 13 GB |
 
   Hugging Face に接続できない場合（中国など）は、自動で hf-mirror.com を
   使います。ダウンロードが止まったら、もう一度始めると続きから再開します。
@@ -81,16 +82,14 @@ LTX はストリーミングでは使えません。LTX では
 ノイズ除去はオフになり、二次復元は RTX Super Res だけが使えます。**大きなモザイクだけ LTX**
 （`--ltx-auto-split`）では、BasicVSR++ で復元する小さなモザイクにノイズ除去が使われます。
 
-ESET をお使いの場合: LTX が起動せず、メッセージに `ebehmonl.dll` または
-`ebehmoni.dll` が出るときは、ESET のディープビヘイビアインスペクション
-（Deep Behavioral Inspection）の除外に Jasna フォルダーを追加してください。
-新しい Jasna を別のフォルダーに入れたら、もう一度追加します。
-
 ### 一時停止と再開
 
-LTX のジョブと区間のあるジョブは、処理しながら進行状況を保存します。**Ⅱ** で一時停止し、**▶** で再開します。
-Jasna を閉じた場合は、同じ動画を同じ出力先と設定で追加し直してください。
-コマンドラインでは同じコマンドをもう一度実行します。
+LTX とほとんどの区間ジョブは **Ⅱ** で一時停止できます。**▶** を押すと再開します。Jasna を開き直してもキューは戻ります。
+動画がキューにない場合だけ、同じ出力先と設定で追加し直します。CLI では同じコマンドをもう一度実行します。
+
+**■** が表示されるジョブは、停止すると最初からやり直します。[BasicVSR++ の区間ジョブ](segments.md#作業ディレクトリ)の一部も該当します。
+
+再開すると、まず保存済みの LTX の処理結果を確認します。**保存した進捗を確認中** には確認の進み具合が表示されます。長い動画では数分かかることがあります。
 
 最後の未完了部分はやり直す場合があります。入力や設定を変えた場合や
 Jasna を更新した場合は、最初からやり直す前に確認します（アプリでは
@@ -100,28 +99,31 @@ Jasna を更新した場合は、最初からやり直す前に確認します�
 
 ### LTX を手動でダウンロードする
 
+<details>
+<summary>ファイルとダウンロード先を表示</summary>
+
 Jasna でのダウンロードが何度も失敗する場合は、ブラウザで
 [huggingface.co/Kruk2/ltx-restore](https://huggingface.co/Kruk2/ltx-restore/tree/0.13.0)
 （または [hf-mirror.com](https://hf-mirror.com/Kruk2/ltx-restore/tree/0.13.0)）から
-ファイルを取得してください。必要なのは選んだモデルのファイルと、その VAE ファイルです（基本画質は 4 ファイル、
+ファイルを取得してください。必要なのは選んだモデルのファイルと、その VAE ファイルです（基本画質 v1 は 4 ファイル、
 それ以外は 3 ファイル）。
 Jasna 0.12 では `0.12.1` ブランチ、0.11.3 以前では `main` ブランチを使ってください。
 
 | 選んだモデル | ファイル |
 | --- | --- |
-| 基本画質 | `ltx-restore-alpha1-distill1-int8.safetensors.enc` |
-| 基本画質 + 高速モード | `ltx-restore-alpha1-distill1-nvfp4.safetensors.enc` |
 | 標準画質 | `ltx-restore-alpha2-distill2-int8.safetensors.enc` |
 | 標準画質 + 高速モード | `ltx-restore-alpha2-distill2-nvfp4.safetensors.enc` |
 | 良好画質 | `ltx-restore-alpha2-distill4-int8.safetensors.enc` |
 | 良好画質 + 高速モード | `ltx-restore-alpha2-distill4-nvfp4.safetensors.enc` |
-| 標準画質・良好画質 + 以前の LTX モデルを使う | 上の名前の `alpha2` を `alpha1` にしたもの |
-| 高画質 | `ltx-restore-alpha1-distill8-int8.safetensors.enc` |
-| 高画質 + 高速モード | `ltx-restore-alpha1-distill8-nvfp4.safetensors.enc` |
-| 最高画質 | `ltx-restore-alpha1-int8.safetensors.enc` |
-| 最高画質 + 高速モード | `ltx-restore-alpha1-nvfp4.safetensors.enc` |
-| VAE（基本画質） | `vae.safetensors.enc`、`vae-encoder-half.safetensors.enc`、`vae-decoder-max.safetensors.enc` |
-| VAE（標準画質・良好画質・高画質・最高画質） | `vae.safetensors.enc`、`vae-decoder-full.safetensors.enc` |
+| 標準画質 v1・良好画質 v1 | 上の名前の `alpha2` を `alpha1` にしたもの |
+| 基本画質 v1 | `ltx-restore-alpha1-distill1-int8.safetensors.enc` |
+| 基本画質 v1 + 高速モード | `ltx-restore-alpha1-distill1-nvfp4.safetensors.enc` |
+| 高画質 v1 | `ltx-restore-alpha1-distill8-int8.safetensors.enc` |
+| 高画質 v1 + 高速モード | `ltx-restore-alpha1-distill8-nvfp4.safetensors.enc` |
+| 最高画質 v1 | `ltx-restore-alpha1-int8.safetensors.enc` |
+| 最高画質 v1 + 高速モード | `ltx-restore-alpha1-nvfp4.safetensors.enc` |
+| VAE（基本画質 v1） | `vae.safetensors.enc`、`vae-encoder-half.safetensors.enc`、`vae-decoder-max.safetensors.enc` |
+| VAE（それ以外のモデル） | `vae.safetensors.enc`、`vae-decoder-full.safetensors.enc` |
 
 別の **LTX エンコーダー**や **LTX デコーダー**を選んだ場合は、それに合わせて `vae-encoder-half`、`vae-encoder-max`
 （フルは `vae.safetensors.enc`）または `vae-decoder-full`、`vae-decoder-half`、`vae-decoder-max`
@@ -131,22 +133,21 @@ Jasna 0.12 では `0.12.1` ブランチ、0.11.3 以前では `main` ブラン�
 フォルダーがなければ作成）。ファイル名は `.enc` を含めてそのままにしてください。
 LTX のジョブをもう一度始めると、ダウンロードの確認は出ません。
 
+</details>
+
 ### LTX のオプション
 
-- **モデル**: **基本画質**、**標準画質**（デフォルト、おすすめ）、**良好画質**、**高画質**、**最高画質**。
-  基本画質は標準画質より約 1.7 倍速く、少しやわらかい仕上がりです。良好画質は少し精細で約 1.5 倍遅くなります。高画質は
-  より精細で約 2.5 倍遅くなります。最高画質は高画質より少し良く、約 5 倍遅く、
-  通常は不要です。RTX 5090 では、標準画質は動画の長さの約 1〜2 倍の時間がかかります。
-  基本画質と最高画質は**詳細**表示で選べます。
-  CLI: `--restoration-model-name ltx-basic`（基本）、`ltx`（標準）、`ltx-4step`（良好）、`ltx-8step`（高画質）、`ltx-undistilled`（最高）。
-- **高速モード**（RTX 50 シリーズのみ）: LTX のステップが約 1.4 倍速く（動画全体では約 10 % 速く）、ディテールはわずかに
-  減り、ダウンロードも小さくなります。CLI: `--ltx-fast`。
-- **以前の LTX モデルを使う**（**詳細**表示）: 標準画質と良好画質で Jasna 0.12 のモデルを使います。
-  以前の仕上がりが好みならオンにしてください。開始時に Jasna がダウンロードします。
-  CLI: `--ltx-previous-models`。
+- **モデル**: **標準画質**（デフォルト、おすすめ）または**良好画質**。良好画質は少し精細で約 1.5 倍遅くなります。
+  CLI では標準に `--restoration-model-name ltx`、良好に `ltx-4step` を使います。
+
+  **v1** は古いモデルです。ほとんどの動画では標準画質と良好画質のほうがきれいです。**基本画質 v1**
+  （**詳細**表示）は標準画質より約 1.7 倍速く、やわらかい仕上がりです。**エキスパート**表示では
+  **標準画質 v1** と**良好画質 v1**（新しいモデルと同じ速さ）、**高画質 v1**（約 2.5 倍遅い）、
+  **最高画質 v1**（約 5 倍遅い）も選べます。CLI: `ltx-basic`、`ltx-v1`、`ltx-4step-v1`、`ltx-8step`、`ltx-undistilled`。
+- **高速モード**（RTX 50 シリーズ、DGX Spark）は LTX の処理が速く、ダウンロードも小さくなります。細部は少し減ることがあります。CLI では `--ltx-fast` を使います。
 - **大きなモザイクをより鮮明に**: 大きなモザイク（クローズアップ、4K）を
   より精細にします。ほとんどの動画に大きなモザイクがあるため、動画全体で最大約 3 倍時間がかかります。空き VRAM が約 9 GB
-  必要で、12 GB のカードでも使えます（区間エディターの区間では 16 GB のカード）。足りない場合は通常
+  必要で、12 GB のカードでも使えます。足りない場合は通常
   どおり復元します。CLI: `--ltx-large-canvas`。
 - **LTX の重なり**（**エキスパート**表示）: LTX が復元する区間どうしで共有するフレーム数で、既定は `17` です。
   モザイクが 4 秒以上続く場面では少ないほど速くなります。`33` は重なりの多い従来のモードです。CLI:
@@ -158,10 +159,10 @@ LTX のジョブをもう一度始めると、ダウンロードの確認は出�
   CLI: `--ltx-trial`。
 - **大きなモザイクだけ LTX**: 大きなモザイクは LTX、小さなものは高速な
   BasicVSR++ で復元します。最も大きいときの最も長い辺が動画の高さのこの割合以上なら
-  大きいとみなします。10% から始めるのがおすすめです。小さなモザイクが多い動画で
-  時間を節約できます。CLI: `--ltx-auto-split 10`。
+  大きいとみなします。1080p より縦に大きい動画は 1080p として数えます。初期設定はオンで 9% です。小さなモザイクが多い動画で
+  時間を節約できます。CLI: `--ltx-auto-split 9`（`0` でオフ）。
 - **LTX エンコーダー**と **LTX デコーダー**（**エキスパート**表示）: **自動**のままにしてください。
-  **マックス**は速くなりますが、少しやわらかい仕上がりです。基本画質がやわらかすぎる場合は、
+  **マックス**は速くなりますが、少しやわらかい仕上がりです。基本画質 v1 がやわらかすぎる場合は、
   両方を**フル**にします。別の選択肢は、開始を押したときにダウンロードされます。
   CLI: `--ltx-vae-encoder` と `--ltx-vae-decoder`。
 
@@ -171,8 +172,8 @@ BasicVSR++ を使います。
 
 ### 所要時間
 
-**一般的な 1080p 動画 1 時間**（10 分のうち約 6 分にモザイクがある）あたりの時間です。
-モデルはデフォルトの標準画質です。
+[0.12.4 のテスト](../../benchmarks/2026-11-24_ltx_gpus_30min.md)は Linux で標準画質を使いました。
+約 6 割の時間にモザイクがある 30 分の動画から、**1080p 動画 1 時間**の所要時間を見積もりました。
 
 | GPU | デフォルト | 大きなモザイクをより鮮明に | 高速モード |
 | --- | ---: | ---: | ---: |
@@ -181,15 +182,11 @@ BasicVSR++ を使います。
 | RTX 4080 | 約 1 時間 15 分 | 約 1 時間 40 分 | 使えません |
 | RTX 3090 | 約 1 時間 45 分 | 約 2 時間 15 分 | 使えません |
 
-- モザイクが頻繁に出たり消えたりする動画は長くかかります。良好画質は約 1.5 倍、高画質は約 2.5 倍、
-  最高画質は約 5 倍遅くなります。RTX 4090 は RTX 5090 の約 1.5 倍、RTX 2080 Ti は約 10 倍の時間がかかります。
-- 初回の LTX は、Jasna がお使いの GPU 向けに準備するため時間がかかります。
-- 進行状況は 4 つのステップで表示されます。最初のステップが終わると、残り時間が正確になります。
-- 他のアプリが GPU を使うと LTX は遅くなります。ゲームやブラウザーを閉じて
-  ください。
-- **Windows**: Windhawk が Jasna 内で動いていると、LTX は「アクセスが拒否
-  されました」で失敗します。Windhawk を終了するか、`jasna.exe` を除外
-  プロセスに追加してください。起動時に Jasna が警告します。
+この動画では高速モードで全体の時間が約 10% 短くなりました。初回は準備に時間がかかります。
+自分の動画での目安は **お試しモード** で確認してください。
+
+[0.13.1 の別のテスト](../../benchmarks/2026-12-13_ltx_linux_nvidia_0.13.0_vs_0.13.1.md)では、
+Linux の RTX 5090 で短い動画 4 本を処理したところ、0.13.0 より所要時間が 28～55% 短くなりました。
 
 ### 復元モデルなし
 
@@ -201,8 +198,10 @@ BasicVSR++ を使います。
 jasna --input input.mp4 --output output.mkv --restoration-model-name none --frame-generation 2x
 ```
 
-インターレース動画のインターレース解除と 60 → 30 FPS も含まれます。これらのどれか 1 つをオンにしてください。何もオンでないと「Nothing to do」で止まります。
+インターレース動画のインターレース解除と 60 → 30 FPS も含まれます。どれもオンでない場合、Jasna は出力設定で動画を再エンコードするだけです。コーデックや画質の値を手早く比べたいときに使えます。
 区間とストリーミングには復元モデルが必要です。
+
+アップスケールだけのジョブは、動画がすでにアップスケールの高さ以上なら「Nothing to do」で止まります。
 
 ## 二次復元
 

@@ -4,31 +4,35 @@ import threading
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor, wait as futures_wait
 from pathlib import Path
-from types import SimpleNamespace
 from dataclasses import replace
 from fractions import Fraction
 
-import numpy as np
 import pytest
 import torch
 
-from factories import AnsweredReply, NullProgressBar, answered_at_once, track_plan, video_metadata
+from conftest import requires_gpu
+from factories import (
+    LTX_TEST_VAES as VAES, AnsweredReply, FakeLtxTransformer as _Transformer, FakeSavingLtxWorker,
+    MarkedFrameDetector as _Detector, NullProgressBar, answered_at_once, gpu_reading, track_plan, video_metadata,
+)
+from jasna.gpu_memory import MIB, GpuReading
 from jasna.ltx import compose_pass, encode_pass, inference, restore, resume_files, speed, vram_budget
 from jasna.ltx import progress as ltx_progress
 from jasna.ltx import spans as ltx_spans
-from jasna.ltx.blocks import OpaqueBlockStore
 from jasna.ltx.camera import WINDOW_FRAMES, CropFrame
 from jasna.ltx.model_files import LtxModelFiles
 from jasna.ltx.plan import plan_video
-from jasna.ltx.tracks import MAX_GAP, Region
-from jasna.ltx.windows import WINDOW_HOP, Window, window_hop
+from jasna.ltx.tracks import MAX_GAP
+from jasna.ltx.windows import WINDOW_HOP, Window, latent_frames, window_hop
+from jasna.memory_costs import ENCODE_GPU_RESERVE, GPU_WINDOWS_MIN_FREE
 from jasna.os_utils import atomic_write
 from jasna.tensor_utils import half_dtype
 
 FILES = LtxModelFiles(Path("t"), Path("v"), Path("d"))
 TEN_PTS_PER_FRAME = ltx_spans.FrameNumbers(start_pts=0, time_base=Fraction(1, 300), fps=30.0)
 REAL_BAR = ltx_progress.Progress.bar
-MOSAIC = Region(box=(10.0, 10.0, 40.0, 40.0), polygon=np.array([[10, 10], [40, 10], [40, 40], [10, 40]], dtype=np.int32))
+
+
 
 
 def _video(frames: int, mosaic: range, pts_step: int = 10) -> list[tuple[torch.Tensor, int]]:
@@ -50,34 +54,8 @@ def _source(video, first: int = 0, batch: int = 4):
     return frames
 
 
-class _Detector:
-    def __init__(self):
-        self.batches: list[list[int]] = []
-
-    def __call__(self, batch, target_hw):
-        self.batches.append([int(frame[1, 0, 0]) for frame in batch])
-        return batch
-
-
 def _progress(frames: int, report=None, *, writer_adds_frame_work: bool = False) -> ltx_progress.Progress:
     return ltx_progress.Progress(frames, disable=True, writer_adds_frame_work=writer_adds_frame_work, report=report)
-
-
-class _Transformer:
-    seeds: list[list[int]] = []
-
-    def __init__(self, path, device, free_vram):
-        self.conditions = [None] * 8
-        self.blocks = OpaqueBlockStore(None, torch.device("cpu"), count=48, resident=40)
-
-    def denoise_chain(self, references, seeds, window_hop, advance):
-        _Transformer.seeds.append(list(seeds))
-        for _ in self.conditions:
-            advance(len(references))
-        return [torch.zeros(1) for _ in references]
-
-    def close(self):
-        pass
 
 
 class _Writer:
@@ -95,53 +73,6 @@ class _Writer:
         self.closed = True
 
 
-@pytest.fixture
-def fakes(monkeypatch, tmp_path):
-    """Fake models; every budget's speed profile has a rate, so no run starts with a speed test."""
-    for budget in ("segment", "free VRAM"):
-        speed.save_rates(
-            tmp_path / "speed.json", speed.profile_key("Test GPU", "t", budget), {"denoise/window512": 4.0}
-        )
-    budgets = []
-    bars = []
-
-    def decode(decoder, latent, free_bytes, generator):
-        budgets.append(free_bytes)
-        return torch.zeros(1, 3, WINDOW_FRAMES, 2, 2)
-
-    def composite(source, candidates, *, feather, projector):
-        out = source.clone()
-        out[2, 0, 0] = len(candidates)
-        return out
-
-    def bar(self, name, total, unit="frame", marks=None):
-        bars.append(NullProgressBar(total))
-        return bars[-1]
-
-    monkeypatch.setattr(
-        restore, "regions_per_frame", lambda frames, h, w: [[MOSAIC] if int(f[0, 0, 0]) else [] for f in frames]
-    )
-    monkeypatch.setattr(restore, "_SpeedTestMosaics", _Detector)
-    monkeypatch.setattr(encode_pass, "crop_to_canvas", lambda frame, crop, projector: torch.zeros(1))
-    monkeypatch.setattr(encode_pass, "vae_pixels", lambda canvases, device: torch.zeros(1))
-    monkeypatch.setattr(inference, "load_video_encoder", lambda path, device, encoder: lambda pixels: torch.zeros(1))
-    monkeypatch.setattr(inference, "load_video_decoder", lambda vae, tuned, device: object())
-    monkeypatch.setattr(inference, "TransformerSource", lambda path: SimpleNamespace(close=lambda: None))
-    monkeypatch.setattr(inference, "LtxTransformer", _Transformer)
-    monkeypatch.setattr(inference, "decode_latent", decode)
-    monkeypatch.setattr(compose_pass, "composite_frame", composite)
-    monkeypatch.setattr(ltx_progress.Progress, "bar", bar)
-    monkeypatch.setattr(vram_budget, "device_free_bytes", lambda device: (3 << 30) + (123 << 20))
-    monkeypatch.setattr(encode_pass, "device_free_bytes", lambda device: (3 << 30) + (123 << 20))
-    monkeypatch.setattr(inference, "device_free_bytes", lambda device: (3 << 30) + (123 << 20))
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
-    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device: "Test GPU")
-    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda device: None)
-    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda device: 5 << 20)
-    _Transformer.seeds = []
-    return budgets, bars
-
-
 def _render(tmp_path):
     return restore.LtxRender(
         detector=_Detector(),
@@ -153,10 +84,11 @@ def _render(tmp_path):
         large_canvas=False,
         window_hop=WINDOW_HOP,
         budget=vram_budget.segment_decode_budget(12 << 30, encoder_bytes=0),
-        budget_name="segment",
+        speed_key=speed.profile_key("Test GPU", "t", VAES, "segment"),
         device=torch.device("cpu"),
         speed_profile=tmp_path / "speed.json",
         max_gap=MAX_GAP, min_duration=0, super_res=None, vr_projector=None, frame_numbers=TEN_PTS_PER_FRAME, routing=None,
+        scene_detection=True,
     )
 
 
@@ -176,7 +108,8 @@ def _restore_video(
         large_canvas=False, window_hop=WINDOW_HOP, seed=seed, device=torch.device("cpu"),
         work_dir=tmp_path, resume_dir=_new_dir(tmp_path), speed_profile=tmp_path / "speed.json", progress=progress,
         cancel=threading.Event(), max_gap=MAX_GAP, min_duration=0, super_res=None, vr_projector=None, routing=routing,
-        frame_numbers=TEN_PTS_PER_FRAME, runtime=_runtime(),
+        frame_numbers=TEN_PTS_PER_FRAME, scene_detection=True,
+        speed_key=speed.profile_key("Test GPU", "t", VAES, "free VRAM"), runtime=_runtime(),
     )
 
 
@@ -213,7 +146,7 @@ def test_a_whole_video_segment_passes_decoded_batches_through():
     assert all(torch.equal(frames, batch) and pts == batch_pts for (_, frames, pts), (batch, batch_pts) in zip(out, batches))
 
 
-def test_a_segment_plans_the_same_wherever_decoding_starts(fakes):
+def test_a_segment_plans_the_same_wherever_decoding_starts(ltx_model_fakes):
     video = _video(30, range(3, 28))
     segment = ltx_spans.LtxSegment(50, 150, seed=0)
     results = []
@@ -231,7 +164,7 @@ def test_a_segment_plans_the_same_wherever_decoding_starts(fakes):
             window_hop=WINDOW_HOP,
             bar=NullProgressBar(),
             cancel=threading.Event(),
-            max_gap=MAX_GAP, min_duration=0, frame_numbers=TEN_PTS_PER_FRAME, basicvsrpp_below=None,
+            max_gap=MAX_GAP, min_duration=0, frame_numbers=TEN_PTS_PER_FRAME, basicvsrpp_below=None, scene_detection=True,
         )
         results.append((plans, detector.batches))
     assert results[0] == results[1]
@@ -246,13 +179,13 @@ def test_frame_numbers_count_from_the_video_start():
     assert ltx_spans.FrameNumbers.of_video(video).frame_number(1000 + 10 * 15360) == 300
 
 
-def test_scan_span_logs_the_plan_in_frames_of_the_whole_input(fakes, caplog):
+def test_scan_span_logs_the_plan_in_frames_of_the_whole_input(ltx_model_fakes, caplog):
     video = _video(30, range(3, 28))
     with caplog.at_level("DEBUG", logger=restore.logger.name):
         restore.scan_span(
             _source(video, 3), [ltx_spans.LtxSegment(50, 150, seed=0)], _Detector(), batch_size=4, frame_h=64, frame_w=64,
             stereo=None, large_canvas=False, window_hop=WINDOW_HOP, bar=NullProgressBar(), cancel=threading.Event(),
-            max_gap=MAX_GAP, min_duration=0, frame_numbers=TEN_PTS_PER_FRAME, basicvsrpp_below=None,
+            max_gap=MAX_GAP, min_duration=0, frame_numbers=TEN_PTS_PER_FRAME, basicvsrpp_below=None, scene_detection=True,
         )
     assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
         ("INFO", "LTX plan: 10 frames, 0 scene cuts, 1 tracks (1 LTX, 0 BasicVSR++), 1 windows: 1 at 512; short windows: 1 of 17 frames"),
@@ -260,7 +193,7 @@ def test_scan_span_logs_the_plan_in_frames_of_the_whole_input(fakes, caplog):
     ]
 
 
-def test_scan_span_bridges_detection_gaps_up_to_max_gap(fakes):
+def test_scan_span_bridges_detection_gaps_up_to_max_gap(ltx_model_fakes):
     video = _video(30, set(range(10)) | set(range(15, 30)))
     whole = ltx_spans.LtxSegment(*ltx_spans.WHOLE_VIDEO_PTS, seed=0)
 
@@ -268,7 +201,7 @@ def test_scan_span_bridges_detection_gaps_up_to_max_gap(fakes):
         (plans,) = restore.scan_span(
             _source(video), [whole], _Detector(), batch_size=4, frame_h=64, frame_w=64, stereo=None, large_canvas=False,
             window_hop=WINDOW_HOP, bar=NullProgressBar(), cancel=threading.Event(), max_gap=max_gap, min_duration=0,
-            frame_numbers=TEN_PTS_PER_FRAME, basicvsrpp_below=None,
+            frame_numbers=TEN_PTS_PER_FRAME, basicvsrpp_below=None, scene_detection=True,
         )
         return [(plan.start, plan.stop) for plan in plans]
 
@@ -276,15 +209,29 @@ def test_scan_span_bridges_detection_gaps_up_to_max_gap(fakes):
     assert spans(5) == [(0, 30)]
 
 
-def test_restore_spans_seeds_segments_and_leaves_other_frames_untouched(fakes, tmp_path):
-    budgets, bars = fakes
+@pytest.mark.parametrize("scene_detection, tracks", [(True, [(0, 10), (10, 20)]), (False, [(0, 20)])])
+def test_scan_span_ends_tracks_at_scene_cuts_only_when_asked(ltx_model_fakes, scene_detection, tracks):
+    video = _video(20, range(20))
+    for frame, _ in video[10:]:
+        frame[2] = 200
+    (plans,) = restore.scan_span(
+        _source(video), [ltx_spans.LtxSegment(*ltx_spans.WHOLE_VIDEO_PTS, seed=0)], _Detector(), batch_size=4, frame_h=64,
+        frame_w=64, stereo=None, large_canvas=False, window_hop=WINDOW_HOP, bar=NullProgressBar(), cancel=threading.Event(),
+        max_gap=MAX_GAP, min_duration=0, frame_numbers=TEN_PTS_PER_FRAME, basicvsrpp_below=None,
+        scene_detection=scene_detection,
+    )
+    assert [(plan.start, plan.stop) for plan in plans] == tracks
+
+
+def test_restore_spans_seeds_segments_and_leaves_other_frames_untouched(ltx_model_fakes, tmp_path):
+    budgets, bars = ltx_model_fakes
     video = _video(30, range(3, 28))
     writer = _Writer()
     segments = (ltx_spans.LtxSegment(50, 150, seed=100), ltx_spans.LtxSegment(200, 260, seed=7))
     _run_spans(tmp_path, [ltx_spans.LtxSpan(_source(video), segments, lambda: writer)])
 
     assert _Transformer.seeds == [[100], [7]]
-    assert budgets == [6 << 30] * 2
+    assert budgets == [vram_budget.segment_decode_budget(12 << 30, encoder_bytes=0)(512)] * 2
     assert bars[2].total == bars[2].n == 16
     inside = {pts for pts in range(50, 150, 10)} | {pts for pts in range(200, 260, 10)}
     assert [pts for pts, _ in writer.frames] == list(range(0, 300, 10))
@@ -293,7 +240,7 @@ def test_restore_spans_seeds_segments_and_leaves_other_frames_untouched(fakes, t
     assert writer.closed
 
 
-def test_restore_spans_opens_each_span_writer_when_it_is_composed(fakes, tmp_path):
+def test_restore_spans_opens_each_span_writer_when_it_is_composed(ltx_model_fakes, tmp_path):
     video = _video(30, range(3, 28))
     opened = []
 
@@ -313,8 +260,8 @@ def test_restore_spans_opens_each_span_writer_when_it_is_composed(fakes, tmp_pat
     assert _Transformer.seeds == [[1], [1]]
 
 
-def test_restore_video_decodes_with_the_free_vram(fakes, tmp_path):
-    budgets, bars = fakes
+def test_restore_video_decodes_with_the_free_vram(ltx_model_fakes, tmp_path):
+    budgets, bars = ltx_model_fakes
     video = _video(12, range(2, 10))
     writer = _Writer()
     _restore_video(tmp_path, _source(video), lambda: writer, seed=5, progress=_progress(12))
@@ -324,10 +271,10 @@ def test_restore_video_decodes_with_the_free_vram(fakes, tmp_path):
     assert len(writer.frames) == 12
 
 
-def test_every_window_of_a_job_denoises_and_decodes_with_the_job_seed(fakes, tmp_path, monkeypatch):
+def test_every_window_of_a_job_denoises_and_decodes_with_the_job_seed(ltx_model_fakes, tmp_path, monkeypatch):
     decode_seeds = []
 
-    def decode(decoder, latent, free_bytes, generator):
+    def decode(decoder, latent, free_bytes, generator, limit_cache):
         decode_seeds.append(generator.initial_seed())
         return torch.zeros(1, 3, WINDOW_FRAMES, 2, 2)
 
@@ -339,9 +286,10 @@ def test_every_window_of_a_job_denoises_and_decodes_with_the_job_seed(fakes, tmp
 
 
 @pytest.mark.parametrize(("below", "restored", "denoised"), [(0.5, [[5, 3, 256, 256]], []), (0.4, [], [[0]])])
-def test_a_routed_track_is_restored_by_basicvsrpp_instead_of_denoised(fakes, tmp_path, below, restored, denoised):
+def test_a_routed_track_is_restored_by_basicvsrpp_instead_of_denoised(ltx_model_fakes, tmp_path, below, restored, denoised):
     """The 30 px mosaic is 47% of the 64 px frame: routed below 50%, not below 40%."""
     shapes = []
+    released_before_denoise = []
 
     def basicvsrpp(crops):
         shapes.append(list(crops.shape))
@@ -350,15 +298,16 @@ def test_a_routed_track_is_restored_by_basicvsrpp_instead_of_denoised(fakes, tmp
     writer = _Writer()
     _restore_video(
         tmp_path, _source(_video(10, range(2, 7))), lambda: writer, seed=0, progress=_progress(10),
-        routing=restore.BasicvsrppRouting(below, basicvsrpp),
+        routing=restore.BasicvsrppRouting(below, basicvsrpp, lambda: released_before_denoise.append(not _Transformer.seeds)),
     )
     assert (shapes, _Transformer.seeds) == (restored, denoised)
+    assert released_before_denoise == [True]
     assert [candidates for _, candidates in writer.frames] == [0, 0, 1, 1, 1, 1, 1, 0, 0, 0]
 
 
 def test_decode_window_converts_a_float32_decode(monkeypatch):
     decoded = torch.tensor([-1.0, 0.0, 1.0]).view(1, 1, 3, 1, 1).expand(1, 3, 3, 1, 1).contiguous()
-    monkeypatch.setattr(inference, "decode_latent", lambda decoder, latent, free_bytes, generator: decoded.clone())
+    monkeypatch.setattr(inference, "decode_latent", lambda decoder, latent, free_bytes, generator, limit_cache: decoded.clone())
     frames = compose_pass._decode_window(None, torch.zeros(1, 128, 1, 1, 1), 0, 512, lambda canvas: 1, torch.device("cpu"))
     assert frames.dtype == torch.uint8 and frames.shape == (3, 3, 1, 1)
     assert frames[:, 0, 0, 0].tolist() == [0, 128, 255]
@@ -516,9 +465,10 @@ class _FramesReadLater:
 def test_compose_frees_each_host_window_on_the_thread_that_made_it(tmp_path, monkeypatch, in_worker):
     crop = CropFrame((0, 0, 4, 4), (4, 4), (0, 0, 0, 0))
     plan = track_plan(Window(index, 0, start, 13, (crop,) * 13) for index, start in enumerate((0, 3, 6)))
-    made_on, freed_on = [], []
+    made_on, freed_on, live_before_decode = [], [], []
 
     def frames(seed):
+        live_before_decode.append(len(made_on) - len(freed_on))
         video = torch.full((13, 3, 4, 4), seed, dtype=torch.uint8)
         made_on.append(threading.current_thread())
         weakref.finalize(video, lambda: freed_on.append(threading.current_thread()))
@@ -529,18 +479,22 @@ def test_compose_frees_each_host_window_on_the_thread_that_made_it(tmp_path, mon
             return _FramesReadLater(frames, params["seed"])
 
     def source():
-        yield torch.zeros(19, 3, 4, 4, dtype=torch.uint8), list(range(19))
+        yield torch.zeros(38, 3, 4, 4, dtype=torch.uint8), list(range(38))
 
     monkeypatch.setattr(compose_pass, "_decode_window", lambda decoder, latent, seed, canvas, budget, device: frames(seed))
     monkeypatch.setattr(compose_pass, "composite_frame", lambda source, candidates, *, feather, projector: source)
-    span = ltx_spans.LtxSpan(source, (ltx_spans.LtxSegment(*ltx_spans.WHOLE_VIDEO_PTS, 0),), _Writer)
+    segments = (ltx_spans.LtxSegment(0, 19, 0), ltx_spans.LtxSegment(19, 38, 1))
+    span = ltx_spans.LtxSpan(source, segments, _Writer)
     compose_pass.compose_span(
-        span, [[plan]], inference.WorkerDecoder(Runtime()) if in_worker else None, [_window_latents(tmp_path, 3)],
-        [resume_files.LatentStore(tmp_path, "reference")], frame_h=64, batch_size=19, budget=lambda canvas: 0, device=torch.device("cpu"), bar=NullProgressBar(),
+        span, [[plan]] * 2, inference.WorkerDecoder(Runtime()) if in_worker else None, [_window_latents(tmp_path, 3)] * 2,
+        [resume_files.LatentStore(tmp_path, "reference")] * 2, frame_h=64, batch_size=19, budget=lambda canvas: 0,
+        device=torch.device("cpu"), bar=NullProgressBar(),
         cancel=threading.Event(), super_res=None, projector=None,
+        decode_stream=None, frame_stream=None,
     )
-    assert len(made_on) == 3 and threading.main_thread() not in made_on
+    assert len(made_on) == 6 and threading.main_thread() not in made_on
     assert freed_on == made_on
+    assert live_before_decode[3] == 0
 
 
 def test_compose_frees_each_basicvsrpp_window_on_the_thread_that_read_it(tmp_path, monkeypatch):
@@ -566,48 +520,23 @@ def test_compose_frees_each_basicvsrpp_window_on_the_thread_that_read_it(tmp_pat
         span, [[plan]], None, [_window_latents(tmp_path, 0)], [Restored()], frame_h=64, batch_size=19,
         budget=lambda canvas: 0, device=torch.device("cpu"), bar=NullProgressBar(), cancel=threading.Event(),
         super_res=None, projector=None,
+        decode_stream=None, frame_stream=None,
     )
     assert len(made_on) == 3 and threading.main_thread() not in made_on
     assert freed_on == made_on
-
-
-def test_segment_decode_budget_never_shrinks_as_the_gpu_grows():
-    budgets = [vram_budget.segment_decode_budget(total, encoder_bytes=0) for total in range(4 << 30, 33 << 30, 1 << 28)]
-    for canvas in (512, 768):
-        sizes = [budget(canvas) for budget in budgets]
-        assert sizes == sorted(sizes)
-
-
-def test_an_8_gb_card_decodes_512_px_windows_within_5_gib():
-    """An 8 GB card's whole job must stay under 7 GiB beside BasicVSR++ and NVENC (#697)."""
-    assert vram_budget.segment_decode_budget(int(7.8 * (1 << 30)), encoder_bytes=0)(512) <= 5 << 30
-
-
-def test_free_vram_budget_keeps_one_value_while_free_vram_wanders_within_a_step(monkeypatch):
-    mib = 1 << 20
-    free = iter((6144 * mib + 1, 6400 * mib, 6655 * mib, 6656 * mib))
-    monkeypatch.setattr(vram_budget, "device_free_bytes", lambda device: next(free))
-    budget = vram_budget.free_vram_budget(torch.device("cuda"))
-    assert [budget(512) for _ in range(4)] == [6144 * mib, 6144 * mib, 6144 * mib, 6656 * mib]
-
-
-def test_free_vram_budget_keeps_the_exact_figure_where_rounding_could_drop_a_fitting_tile(monkeypatch):
-    mib = 1 << 20
-    monkeypatch.setattr(vram_budget, "device_free_bytes", lambda device: 4000 * mib)
-    assert vram_budget.free_vram_budget(torch.device("cuda"))(512) == 4000 * mib
 
 
 @pytest.mark.parametrize(
     ("free_before", "decoded_with", "cached_after"),
     [
         (5 << 30, 6 << 30, 0),
-        (inference.GPU_WINDOWS_MIN_FREE_BYTES - 1, inference.GPU_WINDOWS_MIN_FREE_BYTES - 1 + (1 << 30), 0),
-        (inference.GPU_WINDOWS_MIN_FREE_BYTES, inference.GPU_WINDOWS_MIN_FREE_BYTES, 1 << 30),
+        (GPU_WINDOWS_MIN_FREE.bytes - 1, GPU_WINDOWS_MIN_FREE.bytes - 1 + (1 << 30), 0),
+        (GPU_WINDOWS_MIN_FREE.bytes, GPU_WINDOWS_MIN_FREE.bytes, 1 << 30),
     ],
     ids=["tight budget", "just under the roomy budget", "roomy budget"],
 )
 def test_a_window_decode_returns_cached_memory_only_where_it_could_change_the_decode(
-    monkeypatch, free_before, decoded_with, cached_after
+    monkeypatch, memory_records, free_before, decoded_with, cached_after
 ):
     memory = {"free": free_before, "cached": 1 << 30}
 
@@ -620,25 +549,58 @@ def test_a_window_decode_returns_cached_memory_only_where_it_could_change_the_de
     monkeypatch.setattr(
         inference,
         "decode_latent",
-        lambda decoder, latent, free_bytes, generator: budgets.append(free_bytes) or torch.zeros(1, 3, 2, 4, 4),
+        lambda decoder, latent, free_bytes, generator, limit_cache: budgets.append(free_bytes) or torch.zeros(1, 3, 2, 4, 4),
     )
     compose_pass._decode_window(object(), torch.zeros(1), 7, 512, lambda canvas: memory["free"], torch.device("cpu"))
     assert budgets == [decoded_with]
     assert memory["cached"] == cached_after
+    (record,) = memory_records("decode budget")
+    assert (dict(record.inputs), record.outcome) == (
+        {"canvas": "512px", "kind": "free", "read": free_before // MIB * MIB, "emptied": cached_after == 0},
+        decoded_with // MIB * MIB,
+    )
 
 
-def test_large_canvas_fits_a_12_gb_card_with_a_desktop_on_it():
-    gib = 1 << 30
-    assert vram_budget.large_canvas_fits(True, int(9.7 * gib))
-    assert not vram_budget.large_canvas_fits(True, int(8.5 * gib))
-    assert not vram_budget.large_canvas_fits(False, 30 * gib)
+def test_a_segment_window_decode_keeps_cached_memory_as_its_fixed_budget_cannot_grow(monkeypatch, memory_records):
+    memory = {"cached": 1 << 30}
+    budget = vram_budget.segment_decode_budget(8 << 30, encoder_bytes=0)
+    budgets = []
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: memory.update(cached=0))
+    monkeypatch.setattr(
+        inference,
+        "decode_latent",
+        lambda decoder, latent, free_bytes, generator, limit_cache: budgets.append(free_bytes) or torch.zeros(1, 3, 2, 4, 4),
+    )
+    compose_pass._decode_window(object(), torch.zeros(1), 7, 512, budget, torch.device("cpu"))
+    assert budgets == [budget(512)] and budget(512) < GPU_WINDOWS_MIN_FREE.bytes
+    assert memory["cached"] == 1 << 30
+    assert [(dict(record.inputs)["kind"], dict(record.inputs)["emptied"]) for record in memory_records("decode budget")] == [
+        ("fixed", False)
+    ]
 
 
-def test_segment_large_canvas_follows_the_gpu_size():
-    gib = 1 << 30
-    assert vram_budget.segment_large_canvas(True, 16 * gib)
-    assert not vram_budget.segment_large_canvas(True, 12 * gib)
-    assert not vram_budget.segment_large_canvas(False, 32 * gib)
+def test_a_free_vram_decode_budget_logs_the_reading_it_was_rounded_from(monkeypatch, memory_records):
+    """CUDA sees 14.3 GiB free of a 16 GB card, NVML more: the window decodes with 14 GiB, a whole budget step."""
+    reading = GpuReading(total=16 << 30, view=(14 << 30) + 300 * MIB, device_free=21 << 30)
+    monkeypatch.setattr(vram_budget, "read_gpu_memory", lambda device: reading)
+
+    budget = compose_pass._decode_free_bytes(vram_budget.free_vram_budget(torch.device("cuda")), 512, lambda: None)
+
+    (record,) = memory_records("decode budget")
+    assert (budget, record.outcome) == (14 << 30, 14 << 30)
+    assert {key: dict(record.inputs)[key] for key in ("free", "view", "device_free", "total")} == {
+        "free": (14 << 30) + 300 * MIB, "view": (14 << 30) + 300 * MIB, "device_free": 21 << 30, "total": 16 << 30
+    }
+
+
+@pytest.mark.parametrize(("budget", "place"), [
+    (GPU_WINDOWS_MIN_FREE.bytes - MIB, "host"), (GPU_WINDOWS_MIN_FREE.bytes, "gpu"),
+])
+def test_a_decoded_window_waits_on_the_gpu_only_from_the_roomy_budget_on(memory_records, budget, place):
+    held = compose_pass._held_device(torch.device("cuda"), budget)
+
+    assert held.type == {"gpu": "cuda", "host": "cpu"}[place]
+    assert [record.outcome for record in memory_records("decoded window place")] == [place]
 
 
 class _Clock:
@@ -665,6 +627,20 @@ class _Clock:
         monkeypatch.setattr(torch.cuda, "Event", Event)
 
 
+def test_resume_reports_the_saved_work_check_without_advancing_the_overall_fraction(caplog):
+    reports = []
+    progress = _progress(50, lambda *args: reports.append(args))
+    progress.skip_saved("scan")
+    progress.checking_saves(0, 64)
+    progress.checking_saves(32, 64)
+    ltx_progress.StallWatch(progress).check(progress.advanced_at + 61)
+    assert "32/64 saved windows" in caplog.text
+    progress.checking_saves(64, 64)
+    assert [step.fraction for _, _, step in reports] == [0, 0.5, 1]
+    assert len({fraction for fraction, _, _ in reports}) == 1
+    assert progress.position == (64, 64)
+
+
 def test_progress_reports_the_stage_and_the_share_of_the_whole_run(monkeypatch):
     clock = _Clock(monkeypatch)
     reports = []
@@ -683,6 +659,35 @@ def test_progress_reports_the_stage_and_the_share_of_the_whole_run(monkeypatch):
     ]
     assert [eta for _fraction, eta, _stage in reports[:3]] == [0.0, 0.0, 0.0]
     assert reports[-1][1] == pytest.approx(300.0 * 0.58 / 0.42)
+
+
+@pytest.mark.parametrize(
+    ("known", "name"),
+    [
+        pytest.param({"encode/graph512x65": 0.0}, "encode_first_time", id="a window length this PC has not met"),
+        pytest.param({"encode/graph512x65": 0.0, "encode/graph512x121": 1.5}, "encode", id="every length met before"),
+    ],
+)
+def test_the_encode_pass_is_reported_as_slower_the_first_time_it_meets_a_window_length(known, name):
+    """The pass opens as ``encode`` while its model loads; its frames are reported under ``name``."""
+    reports = []
+    progress = _progress(10, report=lambda *args: reports.append(args))
+    progress.expect(known)
+    with progress.bar("encode", 10) as bar:
+        bar.runs_graphs({(512, 65), (512, 121)})
+        bar.update(5)
+    with progress.bar("denoise", 4, unit="step") as bar:
+        bar.update(2)
+
+    assert [stage.name for _fraction, _eta, stage in reports] == ["encode", name, "denoise", "denoise"]
+
+
+def test_an_eager_encoder_runs_no_graphs_and_a_compiled_one_runs_each_encoded_length(monkeypatch):
+    encoded = {(512, 9): 121, (512, 121): 121, (768, 17): 17}
+
+    assert encode_pass.encoder_graphs(torch.device("cpu"), encoded) == set()
+    monkeypatch.setattr(encode_pass, "encoder_has_a_graph_per_window_length", lambda device: True)
+    assert encode_pass.encoder_graphs(torch.device("cpu"), encoded) == {(512, 121), (768, 17)}
 
 
 def test_progress_reports_each_pass_with_its_own_share_and_time_left(monkeypatch):
@@ -737,6 +742,63 @@ def test_progress_begin_shows_the_next_pass_while_its_model_loads(monkeypatch):
     fraction, _eta, stage = reports[-1]
     assert (stage.name, stage.number, stage.fraction) == ("encode", 2, 0.0)
     assert fraction == pytest.approx(0.02)
+
+
+def test_a_run_without_progress_logs_every_thread_and_then_waits_twice_as_long(caplog):
+    progress = _progress(10)
+    progress.begin("encode")
+    watch = ltx_progress.StallWatch(progress)
+    quiet_from = progress.advanced_at
+    limit = ltx_progress.STALL_WARN_SECONDS
+
+    with caplog.at_level("WARNING", logger="jasna.ltx.progress"):
+        watch.check(quiet_from + limit - 1)
+        assert caplog.messages == []
+        watch.check(quiet_from + limit + 1)
+        watch.check(quiet_from + 2 * limit - 1)
+        watch.check(quiet_from + 2 * limit + 1)
+
+    first, second = caplog.messages
+    assert first.startswith(f"LTX has reported no progress for {limit + 1:.0f} s in the encode pass")
+    assert f"[{threading.current_thread().name}]" in first
+    assert second.startswith(f"LTX has reported no progress for {2 * limit + 1:.0f} s")
+
+
+def test_compose_stall_reports_completed_frames_and_last_sample_without_calling_the_gpu(monkeypatch, caplog):
+    from jasna import gpu_memory
+
+    reading = GpuReading(total=12 << 30, view=8 << 30, device_free=120 * MIB)
+    with monkeypatch.context() as sample:
+        sample.setattr(gpu_memory, "read_gpu_memory", lambda device: reading)
+        gpu_memory.device_used_bytes(torch.device("cuda"))
+    progress = _progress(300)
+    watch = ltx_progress.StallWatch(progress)
+    with progress.bar("compose", 300) as bar:
+        bar.update(72)
+        watch.check(progress.advanced_at + 61)
+        gpu_memory.start_memory_log()
+        watch.check(progress.advanced_at + 121)
+
+    first, second = [record.getMessage() for record in caplog.records if record.name == ltx_progress.logger.name]
+    assert "72/300 frames" in first
+    assert "120 MiB VRAM free" in first and "120 MiB VRAM free" not in second
+    assert "MiB RAM available" in first
+
+
+def test_a_stall_warning_after_new_progress_waits_for_the_doubled_silence(caplog):
+    progress = _progress(10)
+    progress.begin("encode")
+    watch = ltx_progress.StallWatch(progress)
+    limit = ltx_progress.STALL_WARN_SECONDS
+
+    with caplog.at_level("WARNING", logger="jasna.ltx.progress"):
+        watch.check(progress.advanced_at + limit + 1)
+        progress.begin("denoise")
+        watch.check(progress.advanced_at + limit + 1)
+        assert len(caplog.messages) == 1
+        watch.check(progress.advanced_at + 2 * limit + 1)
+
+    assert "in the denoise pass" in caplog.messages[1]
 
 
 _RATES = {
@@ -931,14 +993,14 @@ def test_stage_bars_time_warm_units_for_the_profile(monkeypatch):
         clock.now = 6.0
         bar.update(6)
     with progress.bar("denoise", 6, unit="step") as bar:
-        advance = bar.track(512, 121, 3)
+        advance = bar.tracks(512, [121, 121], 3)
         clock.now = 16.0
         advance(2)
         clock.now = 18.0
         advance(2)
         clock.now = 20.0
         advance(2)
-        other = bar.track(512, 121, 3)
+        other = bar.tracks(512, [121, 121], 3)
         other(2)
 
     compose, denoise = progress.timings["compose"], progress.timings["denoise"]
@@ -948,8 +1010,8 @@ def test_stage_bars_time_warm_units_for_the_profile(monkeypatch):
     assert compose.units == 10
     assert denoise.seconds == 14.0
     assert denoise.units == 8
-    assert denoise.windows == [(512, 121, pytest.approx(4.0 / 4 * 3))]
-    assert denoise.steps == [(512, 121, 1.0), (512, 121, 1.0)]
+    assert denoise.windows == [(512, 121, pytest.approx(4.0 / 4 * 3))] * 2
+    assert denoise.steps == [(512, 121, 1.0)] * 4
 
 
 def test_a_one_step_track_is_timed_from_its_start(monkeypatch):
@@ -957,11 +1019,11 @@ def test_a_one_step_track_is_timed_from_its_start(monkeypatch):
     progress = _progress(10)
     with progress.bar("denoise", 3, unit="step") as bar:
         clock.now = 5.0
-        advance = bar.track(512, 121, 1)
+        advance = bar.tracks(512, [121, 121, 121], 1)
         clock.now = 8.0
         advance(3)
 
-    assert progress.timings["denoise"].windows == [(512, 121, 1.0)]
+    assert progress.timings["denoise"].windows == [(512, 121, 1.0)] * 3
 
 
 def test_worker_passes_are_timed_on_the_wall_clock(monkeypatch):
@@ -1000,39 +1062,41 @@ def test_worker_passes_are_timed_on_the_wall_clock(monkeypatch):
             with bar.window(512, 121):
                 clock.now += 2.0
     with progress.bar("denoise", 6, unit="step", marks=ltx_progress.timing_marks(transformer)) as bar:
-        transformer.denoise_chain([torch.zeros(1), torch.zeros(1)], [1, 2], WINDOW_HOP, bar.track(512, 121, 3))
+        transformer.denoise_chain([torch.zeros(1), torch.zeros(1)], [1, 2], WINDOW_HOP, bar.tracks(512, [121, 121], 3))
 
     assert progress.timings["encode"].windows == [(512, 121, 2.0), (512, 121, 2.0)]
-    assert progress.timings["denoise"].steps == [(512, 121, 0.25), (512, 121, 0.25)]
+    assert progress.timings["denoise"].steps == [(512, 121, 0.25)] * 4
 
 
-def test_restore_spans_logs_the_run_summary(fakes, tmp_path, caplog):
+def test_restore_spans_logs_the_run_summary(ltx_model_fakes, tmp_path, caplog):
     video = _video(12, range(2, 10))
     with caplog.at_level("INFO", logger=restore.logger.name):
         _run_spans(tmp_path, [ltx_spans.LtxSpan(_source(video), (ltx_spans.LtxSegment(*ltx_spans.WHOLE_VIDEO_PTS, 1),), _Writer)])
     summary, profile = [r.getMessage() for r in caplog.records if r.getMessage().startswith("[timing] LTX")]
     assert "full windows 0.125 at 512" in summary
-    assert profile.endswith(speed.profile_key("Test GPU", "t", "segment"))
+    assert profile.endswith(speed.profile_key("Test GPU", "t", VAES, "segment"))
 
 
-def test_restore_spans_saves_the_speed_profile(fakes, tmp_path):
+def test_restore_spans_saves_the_speed_profile(ltx_model_fakes, monkeypatch, tmp_path):
+    monkeypatch.setattr(restore, "SPEED_TEST_MIN_FRAMES", 0)
     (tmp_path / "speed.json").unlink()
     video = _video(12, range(2, 10))
     _run_spans(tmp_path, [ltx_spans.LtxSpan(_source(video), (ltx_spans.LtxSegment(*ltx_spans.WHOLE_VIDEO_PTS, 1),), _Writer)])
-    key = speed.profile_key("Test GPU", "t", "segment")
+    key = speed.profile_key("Test GPU", "t", VAES, "segment")
     assert speed.load_rates(tmp_path / "speed.json", key) == {}
     assert key in json.loads((tmp_path / "speed.json").read_text())
 
 
-def test_a_whole_video_keeps_its_speed_profile_apart_from_segment_renders(fakes, tmp_path):
+def test_a_whole_video_keeps_its_speed_profile_apart_from_segment_renders(ltx_model_fakes, monkeypatch, tmp_path):
+    monkeypatch.setattr(restore, "SPEED_TEST_MIN_FRAMES", 0)
     (tmp_path / "speed.json").unlink()
     _restore_video(tmp_path, _source(_video(12, range(2, 10))), _Writer, seed=1, progress=_progress(0))
     assert list(json.loads((tmp_path / "speed.json").read_text())) == [
-        speed.profile_key("Test GPU", "t", "free VRAM")
+        speed.profile_key("Test GPU", "t", VAES, "free VRAM")
     ]
 
 
-def test_the_planned_work_counts_a_short_windows_share_and_its_crop_on_every_frame_it_covers(fakes, tmp_path, monkeypatch):
+def test_the_planned_work_counts_a_short_windows_share_and_its_crop_on_every_frame_it_covers(ltx_model_fakes, tmp_path, monkeypatch):
     planned = []
     monkeypatch.setattr(ltx_progress.Progress, "plan", lambda self, work: planned.append(work))
     span = ltx_spans.LtxSpan(_source(_video(30, range(3, 28))), (ltx_spans.LtxSegment(*ltx_spans.WHOLE_VIDEO_PTS, 1),), _Writer)
@@ -1041,12 +1105,12 @@ def test_the_planned_work_counts_a_short_windows_share_and_its_crop_on_every_fra
         [span], _render(tmp_path), tmp_path, progress=progress, cancel=threading.Event(), runtime=_runtime()
     )
     (work,) = planned
-    a_33_frame_windows_latents = 5 / 16
-    assert (work.frames, work.windows) == (30, {512: a_33_frame_windows_latents})
+    a_25_frame_windows_latents = 4 / 16
+    assert (work.frames, work.windows) == (30, {512: a_25_frame_windows_latents})
     assert work.crop_megapixels == pytest.approx(25 * 60 * 60 / 1e6)
 
 
-def test_a_prepared_span_denoises_with_many_seeds(fakes, tmp_path):
+def test_a_prepared_span_denoises_with_many_seeds(ltx_model_fakes, tmp_path):
     video = _video(30, range(3, 28))
     span = ltx_spans.LtxSpan(_source(video), (ltx_spans.LtxSegment(50, 150, seed=1),), _Writer)
     progress = _progress(30)
@@ -1072,7 +1136,7 @@ def test_a_prepared_span_denoises_with_many_seeds(fakes, tmp_path):
     assert prepared.largest_canvas == 512
 
 
-def test_restore_spans_shows_each_pass_before_its_model_loads(fakes, monkeypatch, tmp_path):
+def test_restore_spans_shows_each_pass_before_its_model_loads(ltx_model_fakes, monkeypatch, tmp_path):
     reports = []
     shown_at_load = []
 
@@ -1097,7 +1161,7 @@ def test_restore_spans_shows_each_pass_before_its_model_loads(fakes, monkeypatch
     assert shown_at_load == [("encoder", "encode"), ("transformer", "denoise"), ("decoder", "compose")]
 
 
-def test_restore_spans_frees_the_decoder_and_its_cached_memory_after_compose(fakes, monkeypatch, tmp_path):
+def test_restore_spans_frees_the_decoder_and_its_cached_memory_after_compose(ltx_model_fakes, monkeypatch, tmp_path):
     class Decoder:
         pass
 
@@ -1114,12 +1178,103 @@ def test_restore_spans_frees_the_decoder_and_its_cached_memory_after_compose(fak
     assert decoders and released[-1] is True
 
 
-_NEEDS_CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def _own_lengths(windows):
+    """Every window encoded at its own length, as a pass without a speed profile encodes."""
+    return encode_pass.encoded_frames([track_plan(windows)], lambda canvas: 0.0, 1.0)
+
+
+@pytest.mark.parametrize(
+    ("windows", "full_window_seconds", "graph_seconds", "encoded"),
+    [
+        pytest.param({9: 3, 121: 5}, 0.0, 1.0, {9: 9, 121: 121}, id="unknown encode speed keeps every length"),
+        pytest.param({17: 2, 121: 30}, 0.26, 1.0, {17: 121, 121: 121}, id="two short windows share the full graph"),
+        pytest.param({17: 40, 121: 30}, 0.26, 1.0, {17: 17, 121: 121}, id="many short windows keep their graph"),
+        pytest.param({17: 40, 121: 30}, 0.26, 10.0, {17: 121, 121: 121}, id="a slow graph load shares them too"),
+        pytest.param({9: 30, 17: 30, 121: 10}, 0.26, 1.0, {9: 17, 17: 17, 121: 121}, id="neighbours share the longer of them"),
+        pytest.param({113: 2, 121: 5}, 2.0, 1.0, {113: 121, 121: 121}, id="a slow encoder still shares a short padding"),
+        pytest.param({97: 4, 121: 5}, 2.0, 1.0, {97: 97, 121: 121}, id="a slow encoder keeps what costs more to pad"),
+        pytest.param({25: 1, 49: 1}, 0.26, 1.0, {25: 49, 49: 49}, id="the longest length in use is the longest graph"),
+    ],
+)
+def test_window_lengths_share_an_encoder_graph_when_padding_costs_less_than_loading_one(
+    windows, full_window_seconds, graph_seconds, encoded
+):
+    assert encode_pass.shared_encoder_lengths(windows, full_window_seconds, graph_seconds) == encoded
+
+
+def _encode_bar_with_a_profile():
+    progress = _progress(100)
+    progress.expect(_RATES)
+    progress.plan(speed.Work(frames=100, megapixels=2.0, windows={512: 10}, crop_megapixels=40.0))
+    return progress.bar("encode", 100)
+
+
+def test_an_eager_encoder_keeps_every_window_length():
+    with _encode_bar_with_a_profile() as bar:
+        assert bar.full_window_seconds(512) == 0.5
+        assert encode_pass.graph_sharing_window_seconds(torch.device("cpu"), bar)(512) == 0.0
+
+
+def test_a_compiled_encoder_shares_graphs_at_the_profiled_encode_speed(monkeypatch):
+    monkeypatch.setattr(encode_pass, "encoder_has_a_graph_per_window_length", lambda device: True)
+    with _encode_bar_with_a_profile() as bar:
+        assert encode_pass.graph_sharing_window_seconds(torch.device("cpu"), bar)(512) == 0.5
+
+
+def test_an_encode_pass_shares_graphs_at_the_graph_load_its_profile_timed():
+    progress = _progress(100)
+    progress.expect({**_RATES, "encode/graph512x121": 7.5, "encode/graph512x65": 0.0})
+    with progress.bar("encode", 100) as bar:
+        assert bar.encoder_graph_seconds() == 7.5
+
+
+def test_window_lengths_keep_their_own_graphs_until_a_speed_profile_covers_the_run():
+    with _progress(100).bar("encode", 100) as bar:
+        assert bar.full_window_seconds(512) == 0.0
+
+
+def test_encoded_frames_share_graphs_per_canvas_among_ltx_windows_only():
+    def crop(canvas):
+        return CropFrame(crop_box=(0, 0, canvas, canvas), resize_hw=(canvas, canvas), pad=(0, 0, 0, 0))
+
+    ltx = track_plan((Window(0, 0, 0, 9, (crop(512),) * 9, 9), Window(1, 0, 9, 121, (crop(512),) * 121),
+                      Window(2, 0, 130, 17, (crop(768),) * 17, 17)))
+    basicvsrpp = track_plan((Window(3, 0, 0, 25, (crop(256),) * 25, 25),), restorer="basicvsrpp")
+
+    encoded = encode_pass.encoded_frames([ltx, basicvsrpp], {512: 0.26, 768: 0.6}.__getitem__, 1.0)
+
+    assert encoded == {(512, 9): 121, (512, 121): 121, (768, 17): 17}
+
+
+def test_a_window_sharing_a_longer_graph_is_padded_with_its_last_frame_and_keeps_its_own_latent_frames(tmp_path):
+    crop = CropFrame(crop_box=(0, 0, 8, 8), resize_hw=(8, 8), pad=(0, 0, 0, 0))
+    window = Window(0, 0, 0, 2, (crop,) * 2, 9)
+    encoded = []
+
+    def one_latent_frame_per_eight(pixels):
+        encoded.append(pixels)
+        return pixels[:, :, ::8]
+
+    store = resume_files.LatentStore(tmp_path, "reference")
+    buffers = encode_pass._WindowBuffers(torch.device("cpu"), 0)
+    encodes = encode_pass._WindowEncodes(one_latent_frame_per_eight, None, buffers, torch.device("cpu"), NullProgressBar())
+    segment = encode_pass._SegmentEncoder([track_plan((window,))], store, buffers, encodes, None, {(8, 9): 25})
+    try:
+        for value in (10, 20):
+            segment.frame(torch.full((3, 16, 16), value, dtype=torch.uint8))
+        encodes.finish()
+        segment.finish()
+    finally:
+        encodes.close()
+
+    padded = torch.tensor([10.0] + [20.0] * 24).view(1, 1, -1, 1, 1).expand(1, 3, -1, 8, 8)
+    assert torch.equal(encoded[0], padded.div(127.5).sub(1.0).to(half_dtype(torch.device("cpu"))))
+    assert store.get(0).shape[2] == latent_frames(9)
 
 
 @pytest.mark.parametrize(
     ("device", "gpu_bytes"),
-    [("cpu", 0), pytest.param("cuda", 0, marks=_NEEDS_CUDA), pytest.param("cuda", 1 << 30, marks=_NEEDS_CUDA)],
+    [("cpu", 0), pytest.param("cuda", 0, marks=requires_gpu), pytest.param("cuda", 1 << 30, marks=requires_gpu)],
 )
 def test_segment_encoder_feeds_each_window_its_crops_padded_with_the_last(tmp_path, device, gpu_bytes):
     crop = CropFrame(crop_box=(0, 0, 8, 8), resize_hw=(8, 8), pad=(0, 0, 0, 0))
@@ -1133,7 +1288,7 @@ def test_segment_encoder_feeds_each_window_its_crops_padded_with_the_last(tmp_pa
     store = resume_files.LatentStore(tmp_path, "reference")
     buffers = encode_pass._WindowBuffers(torch.device(device), gpu_bytes)
     encodes = encode_pass._WindowEncodes(encode, None, buffers, torch.device(device), NullProgressBar())
-    encoder = encode_pass._SegmentEncoder([track_plan(windows)], store, buffers, encodes, None)
+    encoder = encode_pass._SegmentEncoder([track_plan(windows)], store, buffers, encodes, None, _own_lengths(windows))
     try:
         for value in range(5):
             encoder.frame(torch.full((3, 16, 16), value * 10, dtype=torch.uint8, device=device))
@@ -1160,7 +1315,33 @@ def _two_window_encoder(encode, directory):
     store = resume_files.LatentStore(directory, "reference")
     buffers = encode_pass._WindowBuffers(torch.device("cpu"), 0)
     encodes = encode_pass._WindowEncodes(encode, None, buffers, torch.device("cpu"), NullProgressBar())
-    return encode_pass._SegmentEncoder([plan], store, buffers, encodes, None), encodes, store
+    return encode_pass._SegmentEncoder([plan], store, buffers, encodes, None, _own_lengths(plan.windows)), encodes, store
+
+
+def test_a_basicvsrpp_window_is_restored_while_an_ltx_window_encodes(tmp_path):
+    restoring = threading.Event()
+    encoded_beside_the_restore = []
+
+    def encode(pixels):
+        encoded_beside_the_restore.append(restoring.wait(timeout=5))
+        return pixels
+
+    def restore(crops):
+        restoring.set()
+        return crops
+
+    crop = CropFrame(crop_box=(0, 0, 8, 8), resize_hw=(8, 8), pad=(0, 0, 0, 0))
+    store = resume_files.LatentStore(tmp_path, "reference")
+    buffers = encode_pass._WindowBuffers(torch.device("cpu"), 0)
+    encodes = encode_pass._WindowEncodes(encode, restore, buffers, torch.device("cpu"), NullProgressBar())
+    try:
+        encodes.submit(store, Window(0, 0, 0, 2, (crop,) * 2), buffers.take(2, 8).zero_(), basicvsrpp=False)
+        encodes.submit(store, Window(1, 1, 0, 2, (crop,) * 2), buffers.take(2, 8).zero_(), basicvsrpp=True)
+        encodes.finish()
+    finally:
+        encodes.close()
+    assert encoded_beside_the_restore == [True]
+    assert [store.has(index) for index in (0, 1)] == [True, True]
 
 
 def test_the_frame_loop_fills_the_next_window_while_a_window_encodes(tmp_path):
@@ -1242,7 +1423,7 @@ def _encode_two_windows(encode, store):
     windows = (Window(0, 0, 0, 1, (crop,)), Window(1, 0, 1, 1, (crop,)))
     buffers = encode_pass._WindowBuffers(torch.device("cpu"), 0)
     encodes = encode_pass._WindowEncodes(encode, None, buffers, torch.device("cpu"), NullProgressBar())
-    segment = encode_pass._SegmentEncoder([track_plan(windows)], store, buffers, encodes, None)
+    segment = encode_pass._SegmentEncoder([track_plan(windows)], store, buffers, encodes, None, _own_lengths(windows))
     try:
         for value in range(2):
             segment.frame(torch.full((3, 16, 16), value, dtype=torch.uint8))
@@ -1287,7 +1468,7 @@ def test_window_buffers_reuse_an_encoded_windows_buffer():
     assert buffers.take(WINDOW_FRAMES, 8) is not first
 
 
-@_NEEDS_CUDA
+@requires_gpu
 def test_window_buffers_stay_on_the_gpu_up_to_their_budget():
     window_bytes = 3 * WINDOW_FRAMES * 8 * 8
     buffers = encode_pass._WindowBuffers(torch.device("cuda"), 2 * window_bytes + window_bytes // 2)
@@ -1297,8 +1478,8 @@ def test_window_buffers_stay_on_the_gpu_up_to_their_budget():
     assert buffers.take(WINDOW_FRAMES, 8) is taken[0]
 
 
-@_NEEDS_CUDA
-def test_consecutive_jobs_hold_no_more_gpu_memory_than_the_first(fakes, monkeypatch, tmp_path):
+@requires_gpu
+def test_consecutive_jobs_hold_no_more_gpu_memory_than_the_first(ltx_model_fakes, monkeypatch, tmp_path):
     """cuBLAS keeps a workspace (32 MiB on an RTX 50) for every thread and stream it ran on until
     the process ends: passes on fresh threads and streams left more VRAM taken after every job of
     a session, and its later jobs kept fewer transformer blocks resident."""
@@ -1310,7 +1491,7 @@ def test_consecutive_jobs_hold_no_more_gpu_memory_than_the_first(fakes, monkeypa
         return result
 
     monkeypatch.setattr(inference, "load_video_encoder", lambda path, device, encoder: lambda pixels: on_gpu(torch.zeros(1)))
-    monkeypatch.setattr(inference, "decode_latent", lambda decoder, latent, free_bytes, generator: on_gpu(
+    monkeypatch.setattr(inference, "decode_latent", lambda decoder, latent, free_bytes, generator, limit_cache: on_gpu(
         torch.zeros(1, 3, WINDOW_FRAMES, 2, 2, device=device)))
     monkeypatch.setattr(compose_pass, "composite_frame", lambda source, candidates, *, feather, projector: on_gpu(source))
     render = replace(_render(tmp_path), device=device, budget=vram_budget.free_vram_budget(device))
@@ -1328,13 +1509,28 @@ def test_consecutive_jobs_hold_no_more_gpu_memory_than_the_first(fakes, monkeypa
     assert allocated[2] == allocated[1] == allocated[0]
 
 
-@pytest.mark.parametrize(("device", "free_gib", "expected_gib"), [("cuda", 32, 22), ("cuda", 8, 0), ("cpu", 32, 0)])
-def test_encode_keeps_window_pixels_on_the_gpu_beyond_a_reserve(monkeypatch, device, free_gib, expected_gib):
-    monkeypatch.setattr(encode_pass, "device_free_bytes", lambda device: free_gib << 30)
-    assert encode_pass.encode_gpu_window_bytes(torch.device(device)) == expected_gib << 30
+def test_encode_keeps_window_pixels_on_the_gpu_beyond_a_reserve(monkeypatch, memory_records):
+    """Every byte beyond what the encoder's activations need may hold window pixels on the GPU; the reserve stays
+    free, and the CPU holds none."""
+    free = {"now": 0}
+    monkeypatch.setattr(encode_pass, "read_gpu_memory", lambda device: gpu_reading(free["now"]))
+
+    def held_with(reading):
+        free["now"] = reading
+        return encode_pass.encode_gpu_window_bytes(torch.device("cuda"))
+
+    readings = range(0, 48 << 30, 333 * MIB + 1)
+    held = [held_with(reading) for reading in readings]
+    assert all(0 <= kept <= max(0, reading - ENCODE_GPU_RESERVE.bytes) for kept, reading in zip(held, readings))
+    assert all(kept + ENCODE_GPU_RESERVE.bytes >= reading for kept, reading in zip(held, readings) if kept)
+    assert held == sorted(held) and held[0] == 0 < held[-1]
+    assert [(dict(record.inputs)["free"], record.outcome) for record in memory_records("encode windows on gpu")] == [
+        (reading // MIB * MIB, kept // MIB * MIB) for reading, kept in zip(readings, held)
+    ]
+    assert encode_pass.encode_gpu_window_bytes(torch.device("cpu")) == 0
 
 
-@_NEEDS_CUDA
+@requires_gpu
 def test_worker_encoder_gets_host_pixels_of_a_gpu_window(tmp_path):
     sent = []
 
@@ -1348,7 +1544,7 @@ def test_worker_encoder_gets_host_pixels_of_a_gpu_window(tmp_path):
     buffers = encode_pass._WindowBuffers(torch.device("cuda"), 1 << 30)
     encodes = encode_pass._WindowEncodes(inference.WorkerEncoder(Runtime()), None, buffers, torch.device("cuda"), NullProgressBar())
     plans = [track_plan((Window(0, 0, 0, 2, (crop,) * 2),))]
-    segment = encode_pass._SegmentEncoder(plans, store, buffers, encodes, None)
+    segment = encode_pass._SegmentEncoder(plans, store, buffers, encodes, None, _own_lengths(plans[0].windows))
     try:
         for value in (5, 7):
             segment.frame(torch.full((3, 16, 16), value, dtype=torch.uint8, device="cuda"))
@@ -1373,7 +1569,7 @@ def _worker_reply(op, tensors, advance):
     return {}, []
 
 
-def test_encrypted_span_uses_worker_for_every_model_pass(fakes, monkeypatch, tmp_path):
+def test_encrypted_span_uses_worker_for_every_model_pass(ltx_model_fakes, monkeypatch, tmp_path):
     ops, encoded = [], []
 
     def forbidden(*_args):
@@ -1408,7 +1604,7 @@ def test_encrypted_span_uses_worker_for_every_model_pass(fakes, monkeypatch, tmp
     ]
 
 
-def test_encrypted_worker_starts_on_its_own_thread_while_the_scan_runs(fakes, monkeypatch, tmp_path):
+def test_encrypted_worker_starts_on_its_own_thread_while_the_scan_runs(ltx_model_fakes, monkeypatch, tmp_path):
     scanning, started = threading.Event(), threading.Event()
     requests = []
     scan = restore.scan_span
@@ -1438,7 +1634,7 @@ def test_encrypted_worker_starts_on_its_own_thread_while_the_scan_runs(fakes, mo
     assert requests[0] == ("prepare_transformer", False)
 
 
-def test_a_failed_scan_waits_for_the_worker_start_before_it_raises(fakes, monkeypatch, tmp_path):
+def test_a_failed_scan_waits_for_the_worker_start_before_it_raises(ltx_model_fakes, monkeypatch, tmp_path):
     finished, scan_failed = [], threading.Event()
 
     def request(self, op, params, tensors, advance=None):
@@ -1461,7 +1657,7 @@ def test_a_failed_scan_waits_for_the_worker_start_before_it_raises(fakes, monkey
     assert finished == ["prepare_transformer"]
 
 
-def test_a_worker_that_fails_to_start_stops_the_scan(fakes, monkeypatch, tmp_path):
+def test_a_worker_that_fails_to_start_stops_the_scan(ltx_model_fakes, monkeypatch, tmp_path):
     started: list[Future] = []
     first_batch_scanned = threading.Event()
 
@@ -1496,7 +1692,25 @@ def test_a_worker_that_fails_to_start_stops_the_scan(fakes, monkeypatch, tmp_pat
     assert detector.batches == [[0, 1, 2, 3]]
 
 
-def test_a_run_without_a_speed_profile_runs_a_speed_test_first(fakes, tmp_path):
+def test_a_short_video_without_a_speed_profile_runs_no_speed_test_and_leaves_no_profile(ltx_model_fakes, tmp_path):
+    (tmp_path / "speed.json").unlink()
+    reports = []
+    writer = _Writer()
+    restore.restore_spans(
+        [ltx_spans.LtxSpan(_source(_video(12, range(2, 10))), (ltx_spans.LtxSegment(*ltx_spans.WHOLE_VIDEO_PTS, 7),), lambda: writer)],
+        _render(tmp_path),
+        work_dir=tmp_path, resume_dir=_new_dir(tmp_path),
+        progress=_progress(12, report=lambda *args: reports.append(args)),
+        cancel=threading.Event(), runtime=_runtime(),
+    )
+    assert _Transformer.seeds == [[7]]
+    assert len(writer.frames) == 12
+    assert "speed_test" not in {report[2].name for report in reports}
+    assert not (tmp_path / "speed.json").exists()
+
+
+def test_a_run_without_a_speed_profile_runs_a_speed_test_first(ltx_model_fakes, monkeypatch, tmp_path):
+    monkeypatch.setattr(restore, "SPEED_TEST_MIN_FRAMES", 0)
     (tmp_path / "speed.json").unlink()
     reports = []
     writer = _Writer()
@@ -1518,7 +1732,8 @@ def test_a_run_without_a_speed_profile_runs_a_speed_test_first(fakes, tmp_path):
     )
 
 
-def test_the_speed_test_folder_replaces_crashed_ones_and_is_removed_after(fakes, tmp_path):
+def test_the_speed_test_folder_replaces_crashed_ones_and_is_removed_after(ltx_model_fakes, monkeypatch, tmp_path):
+    monkeypatch.setattr(restore, "SPEED_TEST_MIN_FRAMES", 0)
     (tmp_path / "speed.json").unlink()
     (tmp_path / ".ltx-crashed").mkdir()
     _run_spans(tmp_path, [ltx_spans.LtxSpan(_source(_video(12, range(2, 10))), (ltx_spans.LtxSegment(*ltx_spans.WHOLE_VIDEO_PTS, 7),), _Writer)])
@@ -1527,11 +1742,15 @@ def test_the_speed_test_folder_replaces_crashed_ones_and_is_removed_after(fakes,
     assert list(tmp_path.glob(".ltx-*")) == []
 
 
-def test_a_fresh_encode_pass_counts_frames_and_warms_up_after_its_first_batch(fakes, monkeypatch, tmp_path):
+def _use_wall_clock_bars(monkeypatch):
     monkeypatch.setattr(
         ltx_progress.Progress, "bar",
         lambda self, stage, total, unit="frame", marks=None: REAL_BAR(self, stage, total, unit, ltx_progress._WallClockMark),
     )
+
+
+def test_a_fresh_encode_pass_counts_frames_and_warms_up_after_its_first_batch(ltx_model_fakes, monkeypatch, tmp_path):
+    _use_wall_clock_bars(monkeypatch)
     progress = _progress(12)
     restore.restore_spans(
         [ltx_spans.LtxSpan(_source(_video(12, range(2, 10))), (ltx_spans.LtxSegment(*ltx_spans.WHOLE_VIDEO_PTS, 7),), _Writer)],
@@ -1553,7 +1772,10 @@ def test_skipping_reused_passes_keeps_the_profile_paced_fraction(monkeypatch):
     assert reports[-1] < 0.01
 
 
-def test_a_run_with_a_speed_profile_skips_the_speed_test(fakes, tmp_path):
+def test_a_run_with_a_speed_profile_skips_the_speed_test(ltx_model_fakes, monkeypatch, tmp_path):
+    monkeypatch.setattr(restore, "SPEED_TEST_MIN_FRAMES", 0)
+    render = _render(tmp_path)
+    speed.save_rates(render.speed_profile, render.speed_key, _RATES)
     _run_spans(
         tmp_path,
         [ltx_spans.LtxSpan(_source(_video(12, range(2, 10))), (ltx_spans.LtxSegment(*ltx_spans.WHOLE_VIDEO_PTS, 7),), _Writer)],
@@ -1575,6 +1797,44 @@ def _two_tracks():
     return [ltx_spans.LtxSpan(_source(video), (ltx_spans.LtxSegment(*ltx_spans.WHOLE_VIDEO_PTS, 7),), _Writer)]
 
 
+def _tracks_of(window_counts, *, canvas: int = 4, hops=None) -> list:
+    """One plan per count, with that many windows on ``canvas``; window indices run on."""
+    crop = CropFrame((0, 0, canvas, canvas), (canvas, canvas), (0, 0, 0, 0))
+    plans, index = [], 0
+    for track, count in enumerate(window_counts):
+        windows = [Window(index + offset, track, 3 * offset, 13, (crop,) * 13) for offset in range(count)]
+        index += count
+        plans.append(replace(track_plan(windows, window_hop=hops[track] if hops else 3), track_id=track))
+    return plans
+
+
+def test_consecutive_tracks_are_denoised_together_up_to_the_batch_size(monkeypatch):
+    monkeypatch.setattr(restore, "DENOISE_BATCH_WINDOWS", 4)
+    plans = _tracks_of([1, 2, 1, 1, 6, 1])
+    assert [[p.track_id for p in batch] for batch in restore.track_batches(plans)] == [[0, 1, 2], [3], [4], [5]]
+
+
+def test_a_batch_holds_one_canvas_and_one_window_hop():
+    small, large, other_hop = _tracks_of([1, 1]), _tracks_of([1], canvas=8), _tracks_of([1], hops=[5])
+    batches = restore.track_batches([*small, *large, *other_hop, *small])
+    assert [len(batch) for batch in batches] == [2, 1, 1, 2]
+
+
+def test_a_batch_denoises_every_window_in_one_call_with_each_track_starting_a_chain(tmp_path):
+    plans = _tracks_of([1, 3, 2])
+    references = _window_latents(tmp_path, 6)
+    calls = []
+
+    class Transformer:
+        def denoise_chain(self, references, seeds, window_hop, advance, chain_starts):
+            calls.append(([float(r) for r in references], list(seeds), window_hop, set(chain_starts)))
+            return list(references)
+
+    latents = restore.denoise_tracks(plans, Transformer(), references, seed=9, advance=lambda _n: None)
+    assert calls == [([0.0, 1.0, 2.0, 3.0, 4.0, 5.0], [9] * 6, 3, {0, 1, 4})]
+    assert [float(latent) for latent in latents] == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+
+
 def _record_latent_writes(monkeypatch, kind: str, fail_at: int | None = None) -> list[int]:
     """Window indices of the ``kind`` ("reference" or "final") latents saved from now on; the
     ``fail_at``-th save raises instead."""
@@ -1591,8 +1851,9 @@ def _record_latent_writes(monkeypatch, kind: str, fail_at: int | None = None) ->
     return written
 
 
-def test_resume_reuses_plans_and_encoded_windows_after_encode_failure(fakes, monkeypatch, tmp_path):
+def test_resume_reuses_plans_and_encoded_windows_after_encode_failure(ltx_model_fakes, monkeypatch, tmp_path):
     spans = _two_tracks()
+    monkeypatch.setattr(restore, "DENOISE_BATCH_WINDOWS", 1)
     _record_latent_writes(monkeypatch, "reference", fail_at=2)
     with pytest.raises(RuntimeError, match="reference write interrupted"):
         _resume_spans(tmp_path, spans)
@@ -1603,25 +1864,139 @@ def test_resume_reuses_plans_and_encoded_windows_after_encode_failure(fakes, mon
     assert _Transformer.seeds == [[7], [7]]
 
 
-def test_resume_skips_finished_tracks_and_does_not_load_encoder(fakes, monkeypatch, tmp_path):
+def test_resume_skips_finished_tracks_and_does_not_load_encoder(ltx_model_fakes, monkeypatch, tmp_path):
     spans = _two_tracks()
-    denoise = restore.denoise_track
-
-    def interrupted(plan, *args, **kwargs):
-        if plan.track_id == 1:
-            raise RuntimeError("denoise interrupted")
-        return denoise(plan, *args, **kwargs)
-
-    monkeypatch.setattr(restore, "denoise_track", interrupted)
-    with pytest.raises(RuntimeError, match="denoise interrupted"):
-        _resume_spans(tmp_path, spans)
+    _first_track_saved(monkeypatch, lambda: _resume_spans(tmp_path, spans))
     assert _Transformer.seeds == [[7]]
-    monkeypatch.setattr(restore, "denoise_track", denoise)
     monkeypatch.setattr(inference, "load_video_encoder", lambda *_a: pytest.fail("encoder loaded again"))
     monkeypatch.setattr(restore, "scan_span", lambda *_a, **_k: pytest.fail("scan repeated"))
     _Transformer.seeds.clear()
     _resume_spans(tmp_path, spans)
     assert _Transformer.seeds == [[7]]
+
+
+LICENSED_FILES = LtxModelFiles(Path("t.enc"), Path("v.enc"), Path("d.enc"))
+TWO_TRACKS_RESTORED = set(range(20, 100, 10)) | set(range(300, 380, 10))
+
+
+def _resume_licensed(monkeypatch, tmp_path, spans, worker: FakeSavingLtxWorker) -> None:
+    """``_resume_spans`` with the licensed model files, whose passes ``worker`` runs."""
+
+    def request(runtime, op, params, tensors, advance=None):
+        return worker.request(op, params, tensors, advance)
+
+    monkeypatch.setattr(inference.ModelRuntime, "request", request)
+    monkeypatch.setattr(inference.ModelRuntime, "send", answered_at_once(request))
+    monkeypatch.setattr(encode_pass, "crop_to_canvas", lambda _frame, crop, _projector: torch.zeros(3, crop.canvas, crop.canvas, dtype=torch.uint8))
+    restore.restore_spans(
+        spans, replace(_render(tmp_path), files=LICENSED_FILES), work_dir=tmp_path, resume_dir=tmp_path / "saved",
+        progress=_progress(50), cancel=threading.Event(), runtime=_runtime(LICENSED_FILES),
+    )
+
+
+def _first_track_saved(monkeypatch, run) -> None:
+    """``run`` stops after the first of ``_two_tracks`` is denoised and saved."""
+    monkeypatch.setattr(restore, "DENOISE_BATCH_WINDOWS", 1)
+    denoise = restore.denoise_tracks
+
+    def interrupted(plans, *args, **kwargs):
+        if plans[0].track_id == 1:
+            raise RuntimeError("denoise interrupted")
+        return denoise(plans, *args, **kwargs)
+
+    monkeypatch.setattr(restore, "denoise_tracks", interrupted)
+    with pytest.raises(RuntimeError, match="denoise interrupted"):
+        run()
+    monkeypatch.setattr(restore, "denoise_tracks", denoise)
+
+
+def test_licensed_resume_checks_short_tracks_together_and_repairs_only_the_bad_one(
+    ltx_model_fakes, monkeypatch, tmp_path, caplog
+):
+    spans = _two_tracks()
+    _resume_licensed(monkeypatch, tmp_path, spans, FakeSavingLtxWorker(1))
+    (finals,) = resume_files.span_stores(spans[0], tmp_path / "saved", "final")
+    finals.put(0, torch.tensor([2], dtype=torch.uint8))
+    worker, writer = FakeSavingLtxWorker(1), _Writer()
+    with caplog.at_level("INFO"):
+        _resume_licensed(monkeypatch, tmp_path, [replace(spans[0], open_writer=lambda: writer)], worker)
+    assert worker.requests.count("saved_windows") == 1
+    assert worker.denoised == [1]
+    assert {pts for pts, marker in writer.frames if marker} == TWO_TRACKS_RESTORED
+    assert "2/2 saved windows" in caplog.text
+
+
+def test_cancelling_a_saved_window_check_keeps_the_tracks_for_the_next_resume(tmp_path):
+    cancel = threading.Event()
+    plans = _tracks_of([1, 33])
+    store = resume_files.LatentStore(tmp_path, "final")
+    for plan in plans:
+        for window in plan.windows:
+            store.put(window.index, torch.zeros(1, dtype=torch.uint8))
+        store.commit_track(plan)
+    prepared = restore.PreparedSpan(_two_tracks()[0], (plans,), (resume_files.LatentStore(tmp_path, "reference"),))
+
+    def stop_after_first_batch(_fraction, _eta, stage):
+        if 0 < stage.fraction < 1:
+            cancel.set()
+
+    with pytest.raises(inference.Cancelled):
+        restore._forget_unreadable_saves(
+            [prepared], [(store,)], _runtime(), None, progress=_progress(50, stop_after_first_batch), cancel=cancel,
+        )
+    assert all(store.has_track(plan) for plan in plans)
+
+
+def test_a_licensed_resume_reads_the_windows_its_worker_saved_and_denoises_only_the_rest(
+    ltx_model_fakes, monkeypatch, tmp_path
+):
+    spans = _two_tracks()
+    _first_track_saved(monkeypatch, lambda: _resume_licensed(monkeypatch, tmp_path, spans, FakeSavingLtxWorker(1)))
+    first, _ = resume_files.saved_plans(spans[0], tmp_path / "saved").plans[0]
+    (finals,) = resume_files.span_stores(spans[0], tmp_path / "saved", "final")
+    assert finals.get(first.windows[0].index).dtype == torch.uint8
+    worker, writer = FakeSavingLtxWorker(1), _Writer()
+    _resume_licensed(monkeypatch, tmp_path, [replace(span, open_writer=lambda: writer) for span in spans], worker)
+    assert worker.denoised == [1] and "encode" not in worker.requests
+    assert [pts for pts, _ in writer.frames] == list(range(0, 500, 10))
+    assert {pts for pts, marker in writer.frames if marker} == TWO_TRACKS_RESTORED
+
+
+def test_a_licensed_resume_denoises_a_saved_track_its_worker_cannot_read_again_without_a_warning(
+    ltx_model_fakes, monkeypatch, tmp_path, caplog
+):
+    spans = _two_tracks()
+    _first_track_saved(monkeypatch, lambda: _resume_licensed(monkeypatch, tmp_path, spans, FakeSavingLtxWorker(1)))
+    worker, writer = FakeSavingLtxWorker(2), _Writer()
+    with caplog.at_level("WARNING"):
+        _resume_licensed(monkeypatch, tmp_path, [replace(span, open_writer=lambda: writer) for span in spans], worker)
+    assert worker.denoised == [1, 1] and "encode" in worker.requests
+    assert [pts for pts, _ in writer.frames] == list(range(0, 500, 10))
+    assert {pts for pts, marker in writer.frames if marker} == TWO_TRACKS_RESTORED
+    assert _ltx_log(caplog) == []
+
+
+def test_a_licensed_resume_denoises_windows_an_older_version_saved_in_the_clear_again(
+    ltx_model_fakes, monkeypatch, tmp_path
+):
+    spans = _two_tracks()
+    _first_track_saved(monkeypatch, lambda: _resume_spans(tmp_path, spans))
+    worker, writer = FakeSavingLtxWorker(1), _Writer()
+    _resume_licensed(monkeypatch, tmp_path, [replace(span, open_writer=lambda: writer) for span in spans], worker)
+    assert worker.denoised == [1, 1]
+    assert {pts for pts, marker in writer.frames if marker} == TWO_TRACKS_RESTORED
+
+
+def test_a_local_resume_denoises_windows_a_licensed_worker_saved_again(ltx_model_fakes, monkeypatch, tmp_path):
+    spans = _two_tracks()
+    crop_to_canvas = encode_pass.crop_to_canvas
+    _first_track_saved(monkeypatch, lambda: _resume_licensed(monkeypatch, tmp_path, spans, FakeSavingLtxWorker(1)))
+    monkeypatch.setattr(encode_pass, "crop_to_canvas", crop_to_canvas)
+    _Transformer.seeds.clear()
+    writer = _Writer()
+    _resume_spans(tmp_path, [replace(span, open_writer=lambda: writer) for span in spans])
+    assert _Transformer.seeds == [[7], [7]]
+    assert {pts for pts, marker in writer.frames if marker} == TWO_TRACKS_RESTORED
 
 
 def _broken_second_track(value: float, loads: int | None = None):
@@ -1635,8 +2010,8 @@ def _broken_second_track(value: float, loads: int | None = None):
             loaded.append(self)
             self.broken = loads is None or len(loaded) <= loads
 
-        def denoise_chain(self, references, seeds, window_hop, advance):
-            latents = super().denoise_chain(references, seeds, window_hop, advance)
+        def denoise_chain(self, references, seeds, window_hop, advance, chain_starts=(0,)):
+            latents = super().denoise_chain(references, seeds, window_hop, advance, chain_starts)
             return [torch.full((1,), value)] if self.broken and len(_Transformer.seeds) > 1 else latents
 
     return BrokenSecondTrack
@@ -1648,9 +2023,10 @@ def _ltx_log(caplog) -> list[tuple[str, str]]:
 
 @pytest.mark.parametrize("broken_value", [float("nan"), float("inf")])
 def test_a_track_with_non_finite_latents_after_a_restart_stops_the_run_unsaved_and_resume_denoises_it(
-    fakes, monkeypatch, tmp_path, caplog, broken_value
+    ltx_model_fakes, monkeypatch, tmp_path, caplog, broken_value
 ):
     spans = _two_tracks()
+    monkeypatch.setattr(restore, "DENOISE_BATCH_WINDOWS", 1)
     monkeypatch.setattr(inference, "LtxTransformer", _broken_second_track(broken_value))
     with caplog.at_level("WARNING"), pytest.raises(inference.BrokenResultError, match="broken result"):
         _resume_spans(tmp_path, spans)
@@ -1673,9 +2049,10 @@ def test_a_track_with_non_finite_latents_after_a_restart_stops_the_run_unsaved_a
 
 
 def test_a_broken_track_is_denoised_again_with_a_fresh_transformer_and_the_run_finishes(
-    fakes, monkeypatch, tmp_path, caplog
+    ltx_model_fakes, monkeypatch, tmp_path, caplog
 ):
     spans = _two_tracks()
+    monkeypatch.setattr(restore, "DENOISE_BATCH_WINDOWS", 1)
     monkeypatch.setattr(inference, "LtxTransformer", _broken_second_track(float("nan"), loads=1))
     writer = _Writer()
     with caplog.at_level("WARNING"):
@@ -1685,12 +2062,43 @@ def test_a_broken_track_is_denoised_again_with_a_fresh_transformer_and_the_run_f
     assert _ltx_log(caplog) == [(restore.logger.name, "ERROR"), (inference.logger.name, "WARNING")]
 
 
-def test_resume_after_compose_failure_loads_only_decoder(fakes, monkeypatch, tmp_path):
+def test_a_license_refusal_while_denoising_stops_the_run_with_the_first_track_saved(
+    ltx_model_fakes, monkeypatch, tmp_path
+):
+    """Only a model load gets a fresh worker for a license refusal; denoising restarts only for a broken result."""
+    spans = _two_tracks()
+    monkeypatch.setattr(restore, "DENOISE_BATCH_WINDOWS", 1)
+    loaded = []
+    refusal = f"LTX inference failed in the protected worker: {inference.LICENSE_CHECK_FAILED} (ref R)"
+
+    class RefusingSecondTrack(_Transformer):
+        def __init__(self, *args):
+            super().__init__(*args)
+            loaded.append(self)
+
+        def denoise_chain(self, references, seeds, window_hop, advance, chain_starts=(0,)):
+            if _Transformer.seeds:
+                raise RuntimeError(refusal)
+            return super().denoise_chain(references, seeds, window_hop, advance, chain_starts)
+
+    monkeypatch.setattr(inference, "LtxTransformer", RefusingSecondTrack)
+    with pytest.raises(RuntimeError) as refused:
+        _resume_spans(tmp_path, spans)
+    assert str(refused.value) == refusal
+    assert len(loaded) == 1 and _Transformer.seeds == [[7]]
+    first, second = resume_files.saved_plans(spans[0], tmp_path / "saved").plans[0]
+    (finals,) = resume_files.span_stores(spans[0], tmp_path / "saved", "final")
+    assert finals.has_track(first) and not finals.has_track(second)
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, MemoryError])
+def test_resume_after_compose_failure_loads_only_decoder(ltx_model_fakes, monkeypatch, tmp_path, caplog, failure):
     spans = _two_tracks()
     compose = restore.compose_spans
-    monkeypatch.setattr(restore, "compose_spans", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("compose failed")))
-    with pytest.raises(RuntimeError, match="compose failed"):
+    monkeypatch.setattr(restore, "compose_spans", lambda *_a, **_k: (_ for _ in ()).throw(failure("compose failed")))
+    with pytest.raises(failure, match="compose failed"):
         _resume_spans(tmp_path, spans)
+    assert ("MiB RAM available" in caplog.text) == (failure is MemoryError)
     monkeypatch.setattr(restore, "compose_spans", compose)
     monkeypatch.setattr(inference, "load_video_encoder", lambda *_a: pytest.fail("encoder loaded again"))
     monkeypatch.setattr(inference, "LtxTransformer", lambda *_a: pytest.fail("transformer loaded again"))
@@ -1700,7 +2108,7 @@ def test_resume_after_compose_failure_loads_only_decoder(fakes, monkeypatch, tmp
     assert {pts for pts, marker in writer.frames if marker} == set(range(20, 100, 10)) | set(range(300, 380, 10))
 
 
-def test_incomplete_track_keeps_all_references_until_finals_are_committed(fakes, monkeypatch, tmp_path):
+def test_incomplete_track_keeps_all_references_until_finals_are_committed(ltx_model_fakes, monkeypatch, tmp_path):
     spans = [ltx_spans.LtxSpan(_source(_video(180, range(2, 178))), (ltx_spans.LtxSegment(*ltx_spans.WHOLE_VIDEO_PTS, 7),), _Writer)]
     _record_latent_writes(monkeypatch, "final", fail_at=2)
     with pytest.raises(RuntimeError, match="final write interrupted"):
@@ -1714,45 +2122,7 @@ def test_incomplete_track_keeps_all_references_until_finals_are_committed(fakes,
     assert _Transformer.seeds == [[7, 7]]
 
 
-def _save_whole_video_768_plan(resume_dir: Path) -> None:
-    from jasna.ltx.plan import TrackPlan
-    from jasna.ltx.resume_files import plans_to_arrays
-
-    resume_dir.mkdir()
-    crop = CropFrame((0, 0, 700, 700), (768, 768), (0, 0, 0, 0))
-    polygon = np.array([[0, 0], [700, 0], [700, 700]], dtype=np.int32)
-    plan = TrackPlan(0, 0, ((polygon,),), (1.0,), (Window(0, 0, 0, 1, (crop,)),), 88, "ltx")
-    span = ltx_spans.LtxSpan(_source(_video(12, range(0))), (ltx_spans.LtxSegment(*ltx_spans.WHOLE_VIDEO_PTS, 7),), _Writer)
-    np.savez(resume_files.plan_path(span, resume_dir), frames=np.array(12), **plans_to_arrays([[plan]]))
-
-
-@pytest.mark.parametrize(
-    ("free_gib", "encoder_gib", "large"), [(8, 0, False), (9.7, 0, True), (9.7, 2, False)],
-    ids=["too little free", "enough free", "enough free but the video encoder's share"],
-)
-def test_whole_video_canvas_without_saved_work_follows_the_vram_free_beside_the_video_encoder(
-    tmp_path, free_gib, encoder_gib, large
-):
-    gib = 1 << 30
-    assert vram_budget.whole_video_large_canvas(
-        True, int(free_gib * gib), tmp_path / "saved", encoder_bytes=encoder_gib * gib) is large
-
-
-def test_resume_replays_the_saved_whole_video_canvas_decision(monkeypatch, tmp_path):
-    _save_whole_video_768_plan(tmp_path / "saved")
-    monkeypatch.setattr(vram_budget, "large_canvas_fits", lambda *_a: pytest.fail("canvas decision repeated"))
-
-    assert vram_budget.whole_video_large_canvas(False, 16 << 30, tmp_path / "saved", encoder_bytes=0) is True
-
-
-@pytest.mark.parametrize(("free_gib", "encoder_gib"), [(8, 0), (10, 2)], ids=["short", "short beside the video encoder"])
-def test_resume_of_saved_768_px_windows_fails_plainly_when_vram_is_short(tmp_path, free_gib, encoder_gib):
-    _save_whole_video_768_plan(tmp_path / "saved")
-    with pytest.raises(RuntimeError, match="768 px"):
-        vram_budget.whole_video_large_canvas(True, free_gib << 30, tmp_path / "saved", encoder_bytes=encoder_gib << 30)
-
-
-def test_resuming_only_the_remaining_span_uses_its_original_latents(fakes, monkeypatch, tmp_path):
+def test_resuming_only_the_remaining_span_uses_its_original_latents(ltx_model_fakes, monkeypatch, tmp_path):
     video = _video(50, range(2, 48))
     first = ltx_spans.LtxSpan(_source(video[:20]), (ltx_spans.LtxSegment(20, 180, 7),), _Writer)
 
@@ -1772,7 +2142,7 @@ def test_resuming_only_the_remaining_span_uses_its_original_latents(fakes, monke
     assert {pts for pts, marker in writer.frames if marker} == set(range(220, 480, 10))
 
 
-def test_resume_encodes_only_the_span_whose_encode_was_interrupted(fakes, monkeypatch, tmp_path):
+def test_resume_encodes_only_the_span_whose_encode_was_interrupted(ltx_model_fakes, monkeypatch, tmp_path):
     video = _video(50, range(2, 48))
     spans = [
         ltx_spans.LtxSpan(_source(video[:20]), (ltx_spans.LtxSegment(20, 180, 7),), _Writer),
@@ -1796,3 +2166,189 @@ def test_the_speed_test_mosaics_plan_two_windows_on_each_canvas(frame_h, frame_w
         max_gap=MAX_GAP, min_duration=0, basicvsrpp_below=None,
     )
     assert sorted(w.canvas for plan in plans for w in plan.windows) == [512, 512, 768, 768]
+
+
+@pytest.mark.parametrize("permanent", [False, True])
+def test_denoise_oom_reloads_once_with_less_memory_and_only_redoes_the_unsaved_track(
+    ltx_model_fakes, monkeypatch, tmp_path, permanent
+):
+    class TightGpu(_Transformer):
+        def __init__(self, *args, low_memory=False):
+            super().__init__(*args)
+            self.tight = not low_memory or permanent
+
+        def denoise_chain(self, *args, **kwargs):
+            result = super().denoise_chain(*args, **kwargs)
+            if self.tight and len(self.seeds) > 1:
+                raise torch.OutOfMemoryError("denoise")
+            return result
+
+    monkeypatch.setattr(restore, "DENOISE_BATCH_WINDOWS", 1)
+    monkeypatch.setattr(inference, "LtxTransformer", TightGpu)
+    writer = _Writer()
+    spans = [replace(span, open_writer=lambda: writer) for span in _two_tracks()]
+    if permanent:
+        with pytest.raises(torch.OutOfMemoryError, match="denoise"):
+            _resume_spans(tmp_path, spans)
+        assert not writer.frames
+    else:
+        _resume_spans(tmp_path, spans)
+        assert [pts for pts, _ in writer.frames] == list(range(0, 500, 10))
+    assert _Transformer.seeds == [[7], [7], [7]]
+
+
+@pytest.mark.parametrize("detected", [range(0), range(2, 7)])
+def test_run_reaches_completion_without_a_transformer(ltx_model_fakes, monkeypatch, tmp_path, detected):
+    _use_wall_clock_bars(monkeypatch)
+    fractions = []
+    video = _video(10, detected)
+    _restore_video(
+        tmp_path, _source(video), _Writer, seed=3,
+        progress=_progress(10, report=lambda fraction, *_: fractions.append(fraction)),
+        routing=restore.BasicvsrppRouting(0.5, lambda crops: crops, lambda: None),
+    )
+    assert fractions == sorted(fractions)
+    assert fractions[-1] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("overlap", [17, 25, 33, 41, 49])
+def test_partial_profile_is_recalibrated_with_two_full_windows_across_short_spans(
+    ltx_model_fakes, monkeypatch, tmp_path, overlap
+):
+    monkeypatch.setattr(restore, "SPEED_TEST_MIN_FRAMES", 1)
+    monkeypatch.setattr(restore, "_SpeedTestMosaics", lambda: lambda batch, target_hw: torch.ones_like(batch))
+    first, second = _video(20, range(0)), _video(200, range(0))
+    spans = [
+        ltx_spans.LtxSpan(_source(video), (ltx_spans.LtxSegment(*ltx_spans.WHOLE_VIDEO_PTS, 7),), _Writer)
+        for video in (first, second)
+    ]
+    calibrated = []
+    lengths = restore.encoded_frames
+
+    def observe(plans, *args, **kwargs):
+        calibrated.extend([w.frames for w in p.windows] for p in plans)
+        return lengths(plans, *args, **kwargs)
+
+    monkeypatch.setattr(restore, "encoded_frames", observe)
+    restore.restore_spans(
+        spans, replace(_render(tmp_path), window_hop=WINDOW_FRAMES - overlap),
+        work_dir=tmp_path, resume_dir=_new_dir(tmp_path), progress=_progress(220),
+        cancel=threading.Event(), runtime=_runtime(),
+    )
+    assert calibrated and all(lengths == [121, 121] for lengths in calibrated)
+
+
+@requires_gpu
+def test_spans_reuse_compose_streams_to_share_cached_allocations(tmp_path, monkeypatch):
+    device = torch.device("cuda:0")
+    decode_streams, frame_streams = set(), set()
+    crop = CropFrame((0, 0, 4, 4), (4, 4), (0, 0, 0, 0))
+    plan = track_plan([Window(0, 0, 0, 6, (crop,) * 6)])
+
+    def frames():
+        yield torch.zeros(6, 3, 4, 4, dtype=torch.uint8, device=device), list(range(6))
+
+    def decode(*args, **kwargs):
+        decode_streams.add(torch.cuda.current_stream())
+        return next(frames())[0]
+
+    def composite(source, *args, **kwargs):
+        frame_streams.add(torch.cuda.current_stream())
+        return source
+
+    monkeypatch.setattr(compose_pass, "_decode_window", decode)
+    monkeypatch.setattr(compose_pass, "composite_frame", composite)
+    span = ltx_spans.LtxSpan(frames, (ltx_spans.LtxSegment(*ltx_spans.WHOLE_VIDEO_PTS, 7),), _Writer)
+    stores = (_window_latents(tmp_path, 1),)
+    prepared = restore.PreparedSpan(span, ([plan],), stores)
+    restore.compose_spans(
+        [prepared] * 3, [stores] * 3, None, replace(_render(tmp_path), device=device),
+        progress=_progress(18), cancel=threading.Event(),
+    )
+    assert len(frame_streams) == len(decode_streams) == 1
+    assert frame_streams.isdisjoint(decode_streams)
+
+
+def test_saved_latents_are_released_before_denoising_the_next_batch(ltx_model_fakes, monkeypatch, tmp_path):
+    held = []
+
+    class ObserveBatches(_Transformer):
+        def denoise_chain(self, *args, **kwargs):
+            assert not any(ref() is not None for ref in held)
+            results = super().denoise_chain(*args, **kwargs)
+            held.extend(weakref.ref(value) for value in results)
+            return results
+
+    monkeypatch.setattr(restore, "DENOISE_BATCH_WINDOWS", 1)
+    monkeypatch.setattr(inference, "LtxTransformer", ObserveBatches)
+    _resume_spans(tmp_path, _two_tracks())
+    assert len(held) == 2
+
+
+def test_encode_does_not_keep_spare_host_buffers_for_every_window_length():
+    buffers = encode_pass._WindowBuffers(torch.device("cpu"), 0)
+    held = []
+    for frames in range(9, WINDOW_FRAMES + 1, 8):
+        pixels = buffers.take(frames, 16)
+        held.append(weakref.ref(pixels))
+        buffers.give_back(pixels)
+    assert sum(ref().nbytes for ref in held if ref() is not None) <= encode_pass.ENCODE_AHEAD * pixels.nbytes
+
+
+def test_a_failed_store_stops_a_long_encode_before_all_windows_queue(tmp_path):
+    count = 40
+    encoded = []
+
+    def encode(pixels):
+        encoded.append(True)
+        return pixels
+
+    store = resume_files.LatentStore(tmp_path / "missing", "reference")
+    buffers = encode_pass._WindowBuffers(torch.device("cpu"), 0)
+    encodes = encode_pass._WindowEncodes(encode, None, buffers, torch.device("cpu"), NullProgressBar())
+    try:
+        with pytest.raises(FileNotFoundError):
+            for window in _tracks_of([count])[0].windows:
+                encodes.submit(store, window, buffers.take(window.frames, window.canvas), basicvsrpp=False)
+            encodes.finish()
+    finally:
+        encodes.close()
+    assert 0 < len(encoded) < count
+
+
+def test_encode_can_continue_in_ram_when_the_gpu_refuses_another_window(monkeypatch):
+    empty = torch.empty
+
+    def refuse_device(*args, **kwargs):
+        if kwargs.get("device") == torch.device("cuda:0"):
+            raise torch.OutOfMemoryError("window pixels")
+        return empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", refuse_device)
+    buffers = encode_pass._WindowBuffers(torch.device("cuda:0"), 512 << 20)
+    pixels = buffers.take(121, 8)
+    assert pixels.device.type == "cpu"
+    buffers.give_back(pixels)
+    assert buffers.take(121, 8) is pixels
+
+
+@requires_gpu
+def test_spans_share_the_encoder_stream_and_thread(ltx_model_fakes, monkeypatch, tmp_path):
+    video = _video(30, range(3, 28))
+    spans = [
+        ltx_spans.LtxSpan(_source(video[:15]), (ltx_spans.LtxSegment(50, 150, seed=1),), _Writer),
+        ltx_spans.LtxSpan(_source(video, 15), (ltx_spans.LtxSegment(200, 260, seed=1),), _Writer),
+    ]
+    encodes = []
+
+    def encoder(pixels):
+        encodes.append((torch.cuda.current_stream(), threading.current_thread()))
+        return torch.zeros(1)
+
+    monkeypatch.setattr(inference, "load_video_encoder", lambda *args: encoder)
+    restore.prepare_spans(
+        spans, replace(_render(tmp_path), device=torch.device("cuda:0")), tmp_path,
+        progress=_progress(30), cancel=threading.Event(), runtime=_runtime(),
+    )
+    assert len(encodes) == 2
+    assert encodes[0] == encodes[1]

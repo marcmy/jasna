@@ -13,35 +13,36 @@ from __future__ import annotations
 import json
 import logging
 import math
-from collections.abc import Callable, Sequence
+import sys
+from collections.abc import Callable, Collection, Sequence
 from contextlib import ExitStack, closing
 from pathlib import Path
 
 import torch
 
 from jasna._frozen import is_frozen
-from jasna.accelerator import allocatable_bytes, warn_over_windows_budget
+from jasna.gpu_memory import GpuReading, allocatable_bytes, gpu_refused_allocation, log_memory_decision, warn_over_windows_budget
 from jasna.ltx import transformer as T
 from jasna.ltx.blocks import BlockStore, OpaqueBlockStore, gpu_refused_resident_blocks
 from jasna.ltx.host_tensors import read_host_tensors, zero_tensors
 from jasna.ltx.model_files import PlaceholderHandle, PlaceholderTensors, open_tensors
-from jasna.ltx.windows import SharedLatents, shared_latents
+from jasna.ltx.windows import LATENT_FRAMES, SharedLatents, shared_latents
+from jasna.memory_costs import (
+    DENOISE_ACTIVATION_RESERVE, REFUSAL_RETRY_SHARE, denoise_window_state, denoise_window_workspace, stream_budget,
+)
 from jasna.os_utils import committable_bytes
 from jasna.tensor_utils import compile_static
 
 logger = logging.getLogger(__name__)
 
 STG_BLOCK = 28
-ACTIVATION_RESERVE_BYTES = 3 << 30
 PINNED_CHUNK_BYTES = 64 << 20
-HOST_RESERVE_BYTES = 4 << 30
-"""RAM the rest of the run needs besides the streamed blocks (window latents, decode, compose)."""
 _ADALN_PREFIXES = ("adaln_single.", "prompt_adaln_single.")
 
 
 def resident_block_count(sizes: list[int], usable_vram: Callable[[int], int]) -> int:
     """How many leading blocks stay in VRAM; ``usable_vram(limit)`` checks at most ``limit`` bytes."""
-    reserve = ACTIVATION_RESERVE_BYTES + 2 * max(sizes)
+    reserve = DENOISE_ACTIVATION_RESERVE.bytes + 2 * max(sizes)
     # Probe only what all-resident needs, so the GUI preview/decoder/encoder keep their VRAM.
     budget = usable_vram(sum(sizes) + reserve) - reserve
     resident, used = 0, 0
@@ -65,8 +66,8 @@ def fewest_resident_blocks(sizes: list[int], host_bytes: int) -> int:
 
 def resident_after_refusal(refused: int, fits_now: int) -> int:
     """Resident blocks to try after the GPU refused ``refused`` of them: what a fresh VRAM check
-    says fits, but at least a quarter fewer, since that check already overstated it once."""
-    return min(fits_now, refused * 3 // 4)
+    says fits, but at most ``REFUSAL_RETRY_SHARE`` of them, since that check already overstated it once."""
+    return min(fits_now, REFUSAL_RETRY_SHARE.of(refused))
 
 
 def patchify(latent: torch.Tensor) -> torch.Tensor:
@@ -96,16 +97,6 @@ def fuse_overlaps(
 def sampler_settings(metadata: dict[str, str]) -> tuple[torch.Tensor, float]:
     """The model file's sigma schedule and STG scale (0 for a distilled student)."""
     return torch.tensor(json.loads(metadata["sigmas"]), dtype=torch.float32), float(json.loads(metadata["stg_scale"]))
-
-
-def _window_state_bytes(tokens: int, *, stg: bool) -> int:
-    """Hidden states one window keeps between blocks (conditional, plus perturbed with STG)."""
-    return (2 if stg else 1) * 2 * tokens * 4096 * 2
-
-
-def _window_workspace_bytes(tokens: int) -> int:
-    """Transient activations of one window inside one block."""
-    return 2 * tokens * 4096 * 2 * 10 + T.CHUNK_ROWS * 16384 * 4 * 3
 
 
 def _to_device(tensors: dict[str, torch.Tensor], device: torch.device) -> dict[str, torch.Tensor]:
@@ -163,14 +154,19 @@ def _load_blocks(reader, names: list[dict[str, str]], device: torch.device, size
     streamed from RAM; fewer on the GPU while it refuses them, but never more in RAM than the
     system can still commit."""
     store = OpaqueBlockStore if _opaque_blocks(reader) else BlockStore
-    fewest = fewest_resident_blocks(sizes, committable_bytes() - HOST_RESERVE_BYTES)
     resident = resident_that_fits()
     while True:
+        ram_left = committable_bytes()
+        budget = stream_budget(ram_left, sys.platform)
+        fewest = fewest_resident_blocks(sizes, budget)
+        log_memory_decision("streamed blocks ram", f"at least {fewest}/{len(sizes)} resident", ram_left=ram_left,
+                            budget=budget, blocks=sum(sizes))
         if resident < fewest:
-            streamed = sum(sizes[resident:]) - sum(sizes[fewest:])
+            missing = sum(sizes[resident:]) - budget
+            page_file = ", increase the Windows page file," if sys.platform == "win32" else ""
             raise NotEnoughRamError(
-                f"LTX needs {streamed / 2**30:.1f} GB more free RAM to keep the parts of the model that do not fit on "
-                "the GPU. Close other programs, make the Windows page file bigger, or free GPU memory and try again")
+                f"LTX needs {math.ceil(missing / 2**30 * 10) / 10:.1f} GB more free RAM to load the model. "
+                f"Close other programs{page_file} or free GPU memory and try again")
         try:
             return store.from_reader(reader, names, device, resident=resident)
         except Exception as error:
@@ -204,18 +200,22 @@ def _block_functions(
 
 class LtxTransformer:
     """The restoration transformer loaded from a jasna LTX model file; ``free_vram(device)``
-    gives the VRAM free on the whole GPU, which sizes the resident blocks and window groups."""
+    reads the GPU's memory, whose free VRAM sizes the resident blocks and window groups."""
 
-    def __init__(self, source: TransformerSource, device: torch.device, free_vram: Callable[[torch.device], int]) -> None:
+    def __init__(
+        self, source: TransformerSource, device: torch.device, free_vram: Callable[[torch.device], GpuReading],
+        *, low_memory: bool = False,
+    ) -> None:
         self.device = device
         self._free_vram = free_vram
+        self._low_memory = low_memory
         self.top: dict[str, torch.Tensor] = {}
         self.conditions: list[T.StepConditioning] = []
         self.context: torch.Tensor | None = None
         self.blocks: BlockStore | OpaqueBlockStore | None = None
         self.block_backend = "native opaque store"
         self._over_budget_warned = False
-        self._ropes: dict[tuple[int, int, int], T.Rope] = {}
+        self._ropes: dict[tuple[int, int], T.Rope] = {}
         try:
             with closing(source):
                 T.require_kernels(device)
@@ -246,18 +246,24 @@ class LtxTransformer:
             raise
 
     def _resident_blocks(self, sizes: list[int]) -> int:
-        free = self._free_vram(self.device)
-        if self.device.type != "cuda":
-            return resident_block_count(sizes, lambda limit: free)
+        # the free reading counts this process's cached VRAM as used
+        torch.cuda.empty_cache()
+        reading = self._free_vram(self.device)
+        free = reading.usable
         probed = []
 
         def allocatable(limit: int) -> int:
-            probed.append(allocatable_bytes(self.device, min(free, limit)))
+            probed.append(allocatable_bytes(self.device, min(free, limit)) if self.device.type == "cuda" else free)
             return probed[-1]
 
         resident = resident_block_count(sizes, allocatable)
-        logger.info("LTX VRAM at load: %d MiB free, %d MiB allocatable, %d/%d blocks fit resident",
-                    free >> 20, probed[0] >> 20, resident, len(sizes))
+        if self._low_memory:
+            # Leave more room for one window only to the extent that RAM can hold the extra weights.
+            fewest = fewest_resident_blocks(sizes, stream_budget(committable_bytes(), sys.platform))
+            resident = min(resident, max(fewest, REFUSAL_RETRY_SHARE.of(resident)))
+        log_memory_decision("resident blocks", f"{resident}/{len(sizes)} resident", **reading.figures(),
+                            allocatable=probed[0], reserve=DENOISE_ACTIVATION_RESERVE.bytes, slots=2 * max(sizes),
+                            blocks=sum(sizes))
         return resident
 
     def native_vram_bytes(self) -> int:
@@ -281,17 +287,25 @@ class LtxTransformer:
         self._ropes.clear()
 
     def _rope(self, frames: int, height: int, width: int) -> T.Rope:
-        key = (frames, height, width)
+        # Positions start at zero for every window. Each shorter table is a view of the full one.
+        key = (height, width)
         if key not in self._ropes:
             dim = self.top["patchify_proj.weight"].shape[0]
-            self._ropes[key] = T.build_rope(frames, height, width, dim=dim, heads=T.HEADS, device=self.device)
-        return self._ropes[key]
+            self._ropes[key] = T.build_rope(LATENT_FRAMES, height, width, dim=dim, heads=T.HEADS, device=self.device)
+        table = self._ropes[key]
+        tokens = frames * height * width
+        return T.Rope(table.cos[:, :, :tokens], table.sin[:, :, :tokens])
 
-    def _group_size(self, windows: int, tokens: int) -> int:
-        free = self._free_vram(self.device)
-        free += torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(self.device)
-        fits = (free - _window_workspace_bytes(tokens)) // _window_state_bytes(tokens, stg=bool(self.stg_scale))
-        return max(1, min(windows, int(fits)))
+    def _groups(self, tokens: Sequence[int]) -> list[range]:
+        """The windows (latent plus reference ``tokens`` of each, in order) cut into the runs that
+        are denoised on the GPU together: as many as its free memory holds, of any lengths."""
+        reading = self._free_vram(self.device)
+        cached = torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(self.device)
+        budget = 0 if self._low_memory else reading.usable + cached
+        groups = window_groups(tokens, budget, stg=bool(self.stg_scale))
+        log_memory_decision("window groups", "+".join(str(len(group)) for group in groups), **reading.figures(),
+                            cached=cached, stg=bool(self.stg_scale), windows=str(len(tokens)), tokens=str(max(tokens)))
+        return groups
 
     @torch.inference_mode()
     def denoise_chain(
@@ -300,16 +314,19 @@ class LtxTransformer:
         seeds: Sequence[int],
         window_hop: int,
         advance: Callable[[int], None],
+        chain_starts: Collection[int] = (0,),
     ) -> list[torch.Tensor]:
-        """Final latents ``[1, 128, F, H, W]`` (on the CPU) of one track's windows, given each window's
-        reference latent (the encoded mosaic crop), noise seed and the frames between window
-        starts. ``advance(n)`` reports n window-steps done."""
-        frames, height, width = references[0].shape[2:]
+        """Final latents ``[1, 128, F, H, W]`` (on the CPU) of the windows of one or more tracks of
+        one canvas, given each window's reference latent (the encoded mosaic crop), noise seed
+        and the frames between window starts. A window shares its overlap with the window
+        before it unless its index is in ``chain_starts`` (a track's first window).
+        ``advance(n)`` reports the next n windows done with a step."""
+        height, width = references[0].shape[3:]
         tokens_per_frame = height * width
-        rope = self._rope(frames, height, width)
 
         def denoise(inputs: list[torch.Tensor], step: int) -> list[torch.Tensor]:
-            return self._denoise(inputs, self.conditions[step], rope, tokens_per_frame, self.sigmas[step])
+            ropes = [self._rope(x.shape[1] // 2 // tokens_per_frame, height, width) for x in inputs]
+            return self._denoise(inputs, self.conditions[step], ropes, tokens_per_frame, self.sigmas[step])
 
         latents = denoise_windows(
             references,
@@ -317,10 +334,11 @@ class LtxTransformer:
             self.sigmas,
             window_hop=window_hop,
             steps=len(self.conditions),
-            group=self._group_size(len(references), 2 * frames * tokens_per_frame),
+            groups=self._groups([2 * reference.shape[2] * tokens_per_frame for reference in references]),
             denoise=denoise,
             advance=advance,
             device=self.device,
+            chain_starts=chain_starts,
         )
         # the allocator still holds the chain's peak, so this reads it; once per transformer
         if not self._over_budget_warned:
@@ -331,7 +349,7 @@ class LtxTransformer:
         self,
         inputs: list[torch.Tensor],
         cond: T.StepConditioning,
-        rope: T.Rope,
+        ropes: Sequence[T.Rope],
         tokens_per_frame: int,
         sigma: torch.Tensor,
     ) -> list[torch.Tensor]:
@@ -339,16 +357,16 @@ class LtxTransformer:
         xs = [T.embed_tokens(self.top, x, tokens_per_frame) for x in inputs]
         perturbed: list[torch.Tensor | None] = [None] * len(xs)
         if isinstance(self.blocks, OpaqueBlockStore):
-            self.blocks.begin_step(xs[0].shape[1], len(xs), bool(self.stg_scale))
+            self.blocks.begin_step([x.shape[1] for x in xs], bool(self.stg_scale))
             for index in range(T.NUM_BLOCKS):
                 self.blocks.activate(index)
                 for j in range(len(xs)):
                     if self.stg_scale and index >= STG_BLOCK:
                         source = xs[j] if index == STG_BLOCK else perturbed[j]
                         perturbed[j] = self.blocks.block_forward(
-                            source, cond, self.context, rope, stg_branch=True,
+                            source, cond, self.context, ropes[j], stg_branch=True,
                         )
-                    xs[j] = self.blocks.block_forward(xs[j], cond, self.context, rope)
+                    xs[j] = self.blocks.block_forward(xs[j], cond, self.context, ropes[j])
         else:
             for index in range(T.NUM_BLOCKS):
                 weights = self.blocks.acquire(index)
@@ -357,9 +375,9 @@ class LtxTransformer:
                     if self.stg_scale and index >= STG_BLOCK:
                         source = xs[j] if index == STG_BLOCK else perturbed[j]
                         perturbed[j] = self._block_forward(
-                            weights, source, cond, prompt, rope, skip_self_attention=index == STG_BLOCK
+                            weights, source, cond, prompt, ropes[j], skip_self_attention=index == STG_BLOCK
                         )
-                    xs[j] = self._block_forward(weights, xs[j], cond, prompt, rope)
+                    xs[j] = self._block_forward(weights, xs[j], cond, prompt, ropes[j])
                 self.blocks.release(index)
         out = []
         for lat, x, xp in zip(latents, xs, perturbed):
@@ -371,31 +389,68 @@ class LtxTransformer:
         return out
 
 
-def _pinned_windows(count: int, shape: tuple[int, ...]) -> list[torch.Tensor]:
-    """``count`` bf16 host tensors of ``shape`` in pinned memory, packed into chunks of
-    ``PINNED_CHUNK_BYTES`` (the pinned allocator rounds every allocation up to a power of two)."""
-    per_chunk = max(1, PINNED_CHUNK_BYTES // (math.prod(shape) * torch.bfloat16.itemsize))
-    windows: list[torch.Tensor] = []
-    for start in range(0, count, per_chunk):
-        chunk = torch.empty((min(per_chunk, count - start), *shape), dtype=torch.bfloat16, pin_memory=True)
-        windows.extend(chunk.unbind(0))
+def window_groups(tokens: Sequence[int], free_bytes: int, *, stg: bool) -> list[range]:
+    """Consecutive windows (the latent plus reference ``tokens`` of each) in the runs whose
+    hidden states fit in ``free_bytes`` beside the workspace of the largest; a window that fits
+    nowhere runs alone."""
+    groups = []
+    start = 0
+    while start < len(tokens):
+        stop, state, largest = start + 1, denoise_window_state(tokens[start], stg=stg).bytes, tokens[start]
+        while stop < len(tokens):
+            grown = state + denoise_window_state(tokens[stop], stg=stg).bytes
+            workspace = denoise_window_workspace(max(largest, tokens[stop]), feed_forward_chunk_rows=T.CHUNK_ROWS)
+            if grown + workspace.bytes > free_bytes:
+                break
+            stop, state, largest = stop + 1, grown, max(largest, tokens[stop])
+        groups.append(range(start, stop))
+        start = stop
+    return groups
+
+
+def _host_windows(tokens: Sequence[int], channels: int) -> list[torch.Tensor]:
+    """Pack equal lengths in chunks. The pinned allocator rounds allocations up to powers of two."""
+    windows: list[torch.Tensor] = [None] * len(tokens)
+    pin = True
+    for count in set(tokens):
+        same = [index for index, n in enumerate(tokens) if n == count]
+        shape = (1, 2 * count, channels)
+        window_bytes = math.prod(shape) * torch.bfloat16.itemsize
+        per_chunk = max(1, PINNED_CHUNK_BYTES // window_bytes)
+        for start in range(0, len(same), per_chunk):
+            indices = same[start:start + per_chunk]
+            size = (len(indices), *shape)
+            try:
+                chunk = torch.empty(size, dtype=torch.bfloat16, pin_memory=pin)
+            except RuntimeError as error:
+                if not pin or not gpu_refused_allocation(error):
+                    raise
+                # A refusal applies to the whole batch, including later windows of other lengths.
+                pin = False
+                log_memory_decision("denoise host", "pageable RAM", refused=f"{len(indices) * window_bytes // 1024}KiB")
+                chunk = torch.empty(size, dtype=torch.bfloat16)
+            for index, window in zip(indices, chunk.unbind(0)):
+                windows[index] = window
     return windows
 
 
 class _FusedChain:
-    """Windows' latents pushed in order: each is fused on the GPU with the one before it,
-    which then goes back to its host window."""
+    """Windows' latents pushed in order: each is fused on the GPU with the one before it unless
+    it starts a chain, and the one before it then goes back to its host window."""
 
-    def __init__(self, host: list[torch.Tensor], tokens: int, tokens_per_frame: int, shared: SharedLatents) -> None:
+    def __init__(
+        self, host: list[torch.Tensor], tokens_per_frame: int, shared: SharedLatents, chain_starts: Collection[int]
+    ) -> None:
         self._host = host
         self._shared = shared
-        self._tokens = tokens
         self._tokens_per_frame = tokens_per_frame
+        self._chain_starts = chain_starts
         self._held: tuple[int, torch.Tensor] | None = None
 
     def push(self, index: int, latent: torch.Tensor, right_weights: Sequence[float]) -> None:
         if self._held is not None:
-            fuse_overlaps([self._held[1], latent], self._tokens_per_frame, self._shared, right_weights)
+            if index not in self._chain_starts:
+                fuse_overlaps([self._held[1], latent], self._tokens_per_frame, self._shared, right_weights)
             self._store(*self._held)
         self._held = (index, latent)
 
@@ -404,7 +459,9 @@ class _FusedChain:
         self._held = None
 
     def _store(self, index: int, latent: torch.Tensor) -> None:
-        self._host[index][:, : self._tokens].copy_(latent, non_blocking=True)
+        window = self._host[index]
+        # Pageable copies must finish before the next step stages the same window for upload.
+        window[:, : latent.shape[1]].copy_(latent, non_blocking=window.is_pinned())
 
 
 def denoise_windows(
@@ -414,39 +471,52 @@ def denoise_windows(
     *,
     window_hop: int,
     steps: int,
-    group: int,
+    groups: Sequence[range],
     denoise: Callable[[list[torch.Tensor], int], list[torch.Tensor]],
     advance: Callable[[int], None],
     device: torch.device,
+    chain_starts: Collection[int] = (0,),
 ) -> list[torch.Tensor]:
-    """Final latents of a chain of overlapping windows. Each window waits in pinned host
-    memory as ``[1, 2T, C]`` latent-then-reference tokens; only the ``group`` windows being
-    denoised are on the GPU, so a long take needs no more VRAM than a short one.
+    """Final latents of chains of overlapping windows of one canvas; a window may have fewer
+    frames than the one before it. Each window waits in host memory as ``[1, 2T, C]``
+    latent-then-reference tokens; only the windows of one of ``groups`` are on the GPU at a
+    time, so a long take needs no more VRAM than a short one. A window is fused with the one
+    before it unless its index is in ``chain_starts``.
     ``denoise(inputs, step)`` returns the denoised latents of a group's GPU inputs."""
-    frames, height, width = references[0].shape[2:]
+    height, width = references[0].shape[3:]
     tokens_per_frame = height * width
-    tokens = frames * tokens_per_frame
-    host = _pinned_windows(len(references), (1, 2 * tokens, references[0].shape[1]))
-    for window, reference in zip(host, references):
-        window[:, tokens:].copy_(patchify(reference))
+    tokens = [reference.shape[2] * tokens_per_frame for reference in references]
+    host = _host_windows(tokens, references[0].shape[1])
+    for window, reference, count in zip(host, references, tokens):
+        window[:, count:].copy_(patchify(reference))
     shared = shared_latents(window_hop)
-    chain = _FusedChain(host, tokens, tokens_per_frame, shared)
-    for index, seed in enumerate(seeds):
+    chain = _FusedChain(host, tokens_per_frame, shared, chain_starts)
+    for index, (seed, count) in enumerate(zip(seeds, tokens)):
         generator = torch.Generator(device=device).manual_seed(int(seed))
-        noise = torch.randn(1, 2 * tokens, host[0].shape[-1], device=device, dtype=torch.bfloat16, generator=generator)
-        chain.push(index, noise[:, :tokens].clone(), [0.0] * len(shared.ramp))
+        noise = torch.randn(1, 2 * count, host[0].shape[-1], device=device, dtype=torch.bfloat16, generator=generator)
+        chain.push(index, noise[:, :count].clone(), [0.0] * len(shared.ramp))
     chain.flush()
     for step in range(steps):
-        for start in range(0, len(host), group):
-            members = range(start, min(start + group, len(host)))
-            inputs = [host[i].to(device, non_blocking=True) for i in members]
-            denoised = denoise(inputs, step)
+        for members in groups:
+            try:
+                inputs = [host[i].to(device, non_blocking=True) for i in members]
+                denoised = denoise(inputs, step)
+            except Exception as error:
+                if gpu_refused_allocation(error):
+                    log_memory_decision("denoise refusal", "out of memory", step=str(step + 1),
+                                        first=str(members.start), windows=str(len(members)),
+                                        allocated=torch.cuda.memory_allocated(device),
+                                        reserved=torch.cuda.memory_reserved(device), ram_left=committable_bytes())
+                raise
             for i, x, value in zip(members, inputs, denoised):
-                chain.push(i, _euler(x[:, :tokens], value, sigmas, step), shared.ramp)
+                chain.push(i, _euler(x[:, : tokens[i]], value, sigmas, step), shared.ramp)
+            del inputs, denoised, x, value
             advance(len(members))
         chain.flush()
     torch.cuda.current_stream(device).synchronize()
-    return [unpatchify(window[:, :tokens], frames, height, width) for window in host]
+    return [
+        unpatchify(window[:, :count], count // tokens_per_frame, height, width) for window, count in zip(host, tokens)
+    ]
 
 
 def compiled_block_forward(device: torch.device):

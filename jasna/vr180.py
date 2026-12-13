@@ -4,16 +4,18 @@ import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import get_args
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 
 from jasna.mosaic.detections import Detections
+from jasna.session_config import VrModeName
 
 log = logging.getLogger(__name__)
 
-VR_MODES = ("auto", "off", "sbs", "sbs-fisheye", "tb")
+VR_MODES = get_args(VrModeName)
 FISHEYE_NAME_TOKENS = frozenset({"FSVSS", "SAVR", "URVRSP", "CRVR", "PXVR"})
 DIRECT_VR_NAME_TOKENS = frozenset({"S1VR", "MDVR", "VRKM", "IPVR"})
 PROJECTION_KINDS = ("raw", "fisheye", "gnomonic")
@@ -327,9 +329,13 @@ class StereoDetectionAdapter:
         self,
         frames: torch.Tensor,
         *,
-        mask_hw: tuple[int, int],
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        mask_hw: tuple[int, int] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         left_frames, right_frames = self._split(frames)
+        if mask_hw is None:
+            left_scores, _ = self.detector.scan_scores_masks(left_frames, mask_hw=None)
+            right_scores, _ = self.detector.scan_scores_masks(right_frames, mask_hw=None)
+            return torch.maximum(left_scores, right_scores), None
         mask_h, mask_w = map(int, mask_hw)
         if self.kind == "tb":
             left_hw, right_hw, dim = (mask_h // 2, mask_w), (mask_h - mask_h // 2, mask_w), -2

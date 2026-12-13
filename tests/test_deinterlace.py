@@ -7,17 +7,15 @@ import pytest
 import torch
 from av.video.reformatter import ColorRange as AvColorRange, VideoReformatter
 
+from conftest import requires_gpu
 from jasna.media.deinterlace import Deinterlacer, bwdif_plane
 from jasna.media.probe import get_video_meta_data, restoration_metadata
 from jasna.media.splice import SmartRenderCompatibilityError
 from jasna.media.video_decoder import VideoReader
 from jasna.media.yuv_to_rgb import YuvToRgbConverter
 from jasna.os_utils import resolve_executable
-from jasna.session_factory import splice_source
+from jasna.segment_job import splice_source
 from factories import session_config, write_interlaced_source
-
-needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-
 
 def _bwdif_graph(width: int, height: int, pixel_format: str, field_order: str, mode: str):
     graph = av.filter.Graph()
@@ -96,6 +94,13 @@ def test_bwdif_plane_matches_ffmpeg_on_every_frame(pixel_format, dtype, peak, fi
                 )
 
 
+@pytest.mark.parametrize("intra", [True, False])
+def test_single_chroma_row_has_no_other_field_to_interpolate(intra):
+    row = torch.tensor([[19, 201]], dtype=torch.int32)
+    rebuilt = bwdif_plane(None, row, row, 1, False, intra, 255)
+    assert torch.equal(rebuilt, row)
+
+
 def _rebuilt_frames(deinterlacer: Deinterlacer, frames: torch.Tensor, fields: tuple[int, ...]) -> list[torch.Tensor]:
     rebuilt = []
 
@@ -113,12 +118,13 @@ def _rebuilt_frames(deinterlacer: Deinterlacer, frames: torch.Tensor, fields: tu
     return rebuilt
 
 
-@needs_gpu
+@requires_gpu
 @pytest.mark.parametrize("is_10bit", [False, True])
 @pytest.mark.parametrize("field_order", ["tff", "bff"])
 @pytest.mark.parametrize("fields", [(0,), (0, 1)])
-def test_gpu_kernel_matches_the_torch_path(is_10bit: bool, field_order: str, fields: tuple[int, ...]) -> None:
-    height, width = 64, 96
+@pytest.mark.parametrize("height", [2, 64])
+def test_gpu_kernel_matches_the_torch_path(is_10bit: bool, field_order: str, fields: tuple[int, ...], height: int) -> None:
+    width = 96
     peak = 1023 if is_10bit else 255
     codes = torch.randint(0, peak + 1, (4, height * 3 // 2, width), generator=torch.Generator().manual_seed(1))
     frames = (codes << 6).to(torch.uint16) if is_10bit else codes.to(torch.uint8)
@@ -268,7 +274,7 @@ def _ffmpeg_deinterlaced_rgb(path, metadata, field_order: str, mode: str) -> tup
     return torch.stack(rgb), [frame.pts for frame in deinterlaced]
 
 
-@needs_gpu
+@requires_gpu
 @pytest.mark.parametrize("field_order", ["tff", "bff"])
 @pytest.mark.parametrize(("deinterlace", "mode"), [("fast", "send_frame"), ("double", "send_field")])
 def test_every_backend_reads_interlaced_video_as_ffmpeg_bwdif_shows_it(
@@ -286,7 +292,7 @@ def test_every_backend_reads_interlaced_video_as_ffmpeg_bwdif_shows_it(
         assert torch.equal(frames, expected), backend
 
 
-@needs_gpu
+@requires_gpu
 def test_off_keeps_the_interlaced_frames(tmp_path) -> None:
     source = write_interlaced_source(tmp_path / "interlaced.mp4", "tff", coded_interlaced=True)
     metadata = restoration_metadata(str(source), "fast")
@@ -299,7 +305,7 @@ def test_off_keeps_the_interlaced_frames(tmp_path) -> None:
     assert not torch.equal(frames, deinterlaced)
 
 
-@needs_gpu
+@requires_gpu
 @pytest.mark.parametrize("backend", ["vali", "pyav-sw"])
 @pytest.mark.parametrize("deinterlace", ["fast", "double"])
 def test_a_frame_stride_keeps_every_nth_deinterlaced_frame(tmp_path, backend: str, deinterlace: str) -> None:
@@ -312,7 +318,7 @@ def test_a_frame_stride_keeps_every_nth_deinterlaced_frame(tmp_path, backend: st
     assert torch.equal(strided, every[::3])
 
 
-@needs_gpu
+@requires_gpu
 @pytest.mark.parametrize("backend", ["vali", "pyav-hw", "pyav-sw"])
 @pytest.mark.parametrize("deinterlace", ["fast", "double"])
 def test_a_seek_deinterlaces_like_a_pass_from_the_start(tmp_path, backend: str, deinterlace: str) -> None:
@@ -337,7 +343,7 @@ def test_smart_rendering_is_refused_at_double_frame_rate_only_for_interlaced_vid
     assert splice_source(config, progressive, tmp_path / "out.mp4").metadata.num_frames == 60
 
 
-@needs_gpu
+@requires_gpu
 @pytest.mark.parametrize(("frame_generation", "rate"), [("none", 2), ("2x", 4)])
 def test_double_rate_job_makes_a_frame_of_each_field_and_keeps_the_duration(
     tmp_path, frame_generation: str, rate: int

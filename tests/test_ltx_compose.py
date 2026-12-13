@@ -3,10 +3,12 @@ import numpy as np
 import pytest
 import torch
 
+from conftest import requires_gpu
 from jasna.vr180 import StereoLayout
 from jasna.ltx.camera import letterbox
 from jasna.ltx.compose import (
     Candidate,
+    _area_weights,
     canvas_to_source,
     composite_frame,
     crop_edge_ramp,
@@ -16,6 +18,14 @@ from jasna.ltx.compose import (
     polygon_box,
     polygon_mask,
 )
+
+
+@pytest.mark.parametrize("height, canvas", [(1, 512), (369, 512), (511, 512), (768, 768), (877, 1536)])
+def test_downscaling_each_source_row_matches_area_interpolation(height, canvas):
+    rows = np.eye(canvas, dtype=np.float32)
+    expected = cv2.resize(rows, (canvas, height), interpolation=cv2.INTER_AREA)
+    weights = _area_weights(height, canvas, torch.device("cpu"))
+    np.testing.assert_allclose(weights.numpy(), expected, rtol=0, atol=1e-7)
 
 
 def _frame(seed: int = 0) -> torch.Tensor:
@@ -52,7 +62,7 @@ _REGION_POLYGONS = [
 ]
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA"))])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_gpu)])
 @pytest.mark.parametrize("polygon", _REGION_POLYGONS)
 def test_feather_alpha_inside_the_polygon_box_matches_the_whole_region(device, polygon):
     shape, feather = (120, 200), 12
@@ -65,7 +75,7 @@ def test_feather_alpha_inside_the_polygon_box_matches_the_whole_region(device, p
     torch.testing.assert_close(in_box, whole, rtol=0.0, atol=1e-6)
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA"))])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_gpu)])
 @pytest.mark.parametrize("seed", range(4))
 def test_outside_the_union_feather_is_outside_every_track_feather(device, seed):
     rng = np.random.default_rng(seed)
@@ -143,6 +153,31 @@ def test_zero_weight_and_no_candidates_keep_the_source():
     polygon = [[300.0, 200.0], [360.0, 200.0], [360.0, 260.0]]
     assert torch.equal(composite_frame(source, [], feather=8, projector=None), source)
     assert torch.equal(composite_frame(source, [Candidate(restored, crop, 0.0, 0, [polygon], 1.0)], feather=8, projector=None), source)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_gpu)])
+@pytest.mark.parametrize(
+    ("crop_box", "polygon"),
+    [
+        ((384, 100, 640, 356), [[640.0, 200.0], [642.0, 200.0], [642.0, 260.0], [640.0, 260.0]]),
+        ((0, 100, 256, 356), [[-3.0, 200.0], [-1.0, 200.0], [-1.0, 260.0], [-3.0, 260.0]]),
+        ((200, 104, 456, 360), [[300.0, 360.0], [360.0, 360.0], [360.0, 362.0], [300.0, 362.0]]),
+        ((200, 100, 456, 356), [[600.0, 200.0], [630.0, 200.0], [630.0, 260.0], [600.0, 260.0]]),
+        ((200, 100, 456, 356), [[300.0, 10.0], [360.0, 10.0], [360.0, 40.0], [300.0, 40.0]]),
+    ],
+    ids=[
+        "past the right frame edge", "past the left frame edge", "past the bottom frame edge", "beside its crop",
+        "above its crop",
+    ],
+)
+def test_a_mosaic_outline_with_no_pixel_in_the_composited_area_keeps_the_source(device, crop_box, polygon):
+    source = _frame(4).to(device)
+    crop = letterbox(crop_box, 256)
+    restored = torch.zeros((3, 256, 256), dtype=torch.uint8, device=device)
+
+    out = composite_frame(source, [Candidate(restored, crop, 1.0, 0, [polygon], 1.0)], feather=8, projector=None)
+
+    assert torch.equal(out, source)
 
 
 def test_two_agreeing_windows_equal_one():

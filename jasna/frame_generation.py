@@ -8,9 +8,10 @@ from typing import TYPE_CHECKING
 import torch
 
 from jasna.media.video_encoder import ENCODE_BUFFER_SIZE, EncodeOrder
+from jasna.pixels import to_uint8
 
 if TYPE_CHECKING:
-    from jasna.ltx.spans import FrameWriter
+    from jasna.media.frames import FrameWriter
 
 
 class FrameGenerationWriter:
@@ -19,13 +20,13 @@ class FrameGenerationWriter:
     half the source time base. The last frame is written twice, the copy half its frame
     interval later, so ``N`` frames become ``2N`` and the output keeps the source duration.
     Frames are paired after the encoder's ``EncodeOrder``, so out-of-order source PTS give
-    even midpoints."""
+    even midpoints, and with ``frame_ticks`` it paces the source frames evenly first."""
 
-    def __init__(self, writer: FrameWriter, generate: RtxFrameGeneration) -> None:
+    def __init__(self, writer: FrameWriter, generate: RtxFrameGeneration, frame_ticks: int | None) -> None:
         """Owns ``generate`` and closes it with ``writer``."""
         self._writer = writer
         self._generate = generate
-        self._order = EncodeOrder(hold=ENCODE_BUFFER_SIZE // 2, pts_origin=0)
+        self._order = EncodeOrder(hold=ENCODE_BUFFER_SIZE // 2, pts_origin=0, frame_ticks=frame_ticks)
         self._previous: tuple[torch.Tensor, int] | None = None
         self._interval = 0
 
@@ -94,7 +95,7 @@ class RtxFrameGeneration:
         with on_default_stream(self._device):
             image = torch.from_dlpack(self._effect.run_at_timestep(*inputs, 0.5).image)
             # The effect reuses one output buffer, so this copy must be made before the next run.
-            generated = image.clamp(0.0, 1.0).mul_(255.0).round_().to(torch.uint8)
+            generated = to_uint8(image)
         generated.record_stream(torch.cuda.current_stream(self._device))
         return generated
 

@@ -36,20 +36,21 @@ NVIDIA, AMD, CPU = AcceleratorVendor.NVIDIA, AcceleratorVendor.AMD, AcceleratorV
 
 
 @pytest.mark.parametrize(
-    ("vendor", "major", "gpu_check", "driver_ok", "support", "launched"),
+    ("amd_architecture", "major", "gpu_check", "driver_ok", "support", "launched"),
     [
-        (NVIDIA, 8, (True, "RTX 3090"), True, (NVIDIA, False, False), ["cuda"]),
-        (NVIDIA, 9, (True, "GPU"), True, (NVIDIA, False, True), ["cuda"]),
-        (NVIDIA, 12, (True, "GPU"), True, (NVIDIA, True, True), ["cuda"]),
-        (AMD, 12, (True, "GPU"), True, (AMD, False, False), ["cuda"]),
-        (NVIDIA, 12, (False, "no_cuda"), True, (CPU, False, False), []),
-        (NVIDIA, 12, (False, ("arch_unsupported", "gfx1103")), True, (CPU, False, False), []),
-        (AMD, 12, (True, "AMD GPU"), False, (CPU, False, False), []),
+        (None, 8, (True, "RTX 3090"), True, (NVIDIA, False, False, True), ["cuda"]),
+        (None, 9, (True, "GPU"), True, (NVIDIA, False, True, True), ["cuda"]),
+        (None, 12, (True, "GPU"), True, (NVIDIA, True, True, True), ["cuda"]),
+        ("gfx1201", 12, (True, "GPU"), True, (AMD, False, False, True), ["cuda"]),
+        ("gfx1030", 12, (True, "GPU"), True, (AMD, False, False, False), ["cuda"]),
+        (None, 12, (False, "no_cuda"), True, (CPU, False, False, False), []),
+        (None, 12, (False, ("arch_unsupported", "gfx1103")), True, (CPU, False, False, False), []),
+        ("gfx1201", 12, (True, "AMD GPU"), False, (CPU, False, False, False), []),
     ],
-    ids=["ampere", "hopper", "blackwell", "amd", "no-cuda", "unsupported-arch", "amd-old-driver"],
+    ids=["ampere", "hopper", "blackwell", "amd", "amd-without-ltx", "no-cuda", "unsupported-arch", "amd-old-driver"],
 )
 def test_warm_up_reports_gpu_support_and_launches_a_kernel_only_on_a_usable_gpu(
-    request, monkeypatch, cuda_capability, vendor, major, gpu_check, driver_ok, support, launched
+    request, monkeypatch, cuda_capability, amd_architecture, major, gpu_check, driver_ok, support, launched
 ):
     import torch
 
@@ -57,8 +58,8 @@ def test_warm_up_reports_gpu_support_and_launches_a_kernel_only_on_a_usable_gpu(
     from jasna.gui.system_checks import warm_up_cuda
 
     cuda_capability((major, 0))
-    if vendor is AMD:
-        request.getfixturevalue("amd_gpu")()
+    if amd_architecture is not None:
+        request.getfixturevalue("amd_gpu")(amd_architecture)
     devices: list[str] = []
     monkeypatch.setattr(torch, "zeros", lambda *_a, device=None, **_k: devices.append(device))
     monkeypatch.setattr(system_requirements, "check_supported_gpu", lambda: gpu_check)
@@ -76,7 +77,7 @@ def _logged_warnings(app) -> list[str]:
 @pytest.mark.parametrize("all_passed", [False, True])
 def test_continuing_with_warnings_does_not_record_a_pass(jasna_app, rerun, all_passed):
     from jasna import __version__
-    from jasna.gui.locales import t
+    from jasna.locales import t
 
     previous = jasna_app._preset_manager.get_system_check_passed_version()
     jasna_app._on_system_check_complete(True, all_passed, quit_when_blocked=not rerun)
@@ -91,7 +92,7 @@ def test_startup_warns_only_when_windhawk_is_loaded(jasna_app, monkeypatch, load
     from tkinter import messagebox
 
     from jasna import os_utils
-    from jasna.gui.locales import t
+    from jasna.locales import t
 
     monkeypatch.setattr(os_utils, "windows_module_loaded", lambda name: loaded and name == "windhawk.dll")
     shown = []
@@ -107,7 +108,7 @@ def test_startup_warns_only_when_windhawk_is_loaded(jasna_app, monkeypatch, load
 @pytest.mark.parametrize("hard_disk", [True, False])
 def test_startup_warns_when_installed_on_a_hard_disk(jasna_app, monkeypatch, hard_disk):
     from jasna import system_requirements
-    from jasna.gui.locales import t
+    from jasna.locales import t
 
     monkeypatch.setattr(system_requirements, "install_on_hard_disk", lambda: hard_disk)
 
@@ -116,12 +117,33 @@ def test_startup_warns_when_installed_on_a_hard_disk(jasna_app, monkeypatch, har
     assert _logged_warnings(jasna_app) == ([t("hard_disk_warning")] if hard_disk else [])
 
 
+@pytest.mark.parametrize("card", ["NVIDIA GeForce RTX 4070 Ti", None])
+def test_the_amd_version_warns_of_an_nvidia_card_it_cannot_use_once_the_gpu_is_known(jasna_app, monkeypatch, card):
+    from tkinter import messagebox
+
+    from jasna import system_requirements
+    from jasna.accelerator import AcceleratorVendor
+    from jasna.locales import t
+
+    monkeypatch.setattr(
+        system_requirements, "unused_nvidia_card", lambda *, gpu_runs_ltx: None if gpu_runs_ltx else card
+    )
+    shown = []
+    monkeypatch.setattr(messagebox, "showwarning", lambda title, message, parent: shown.append((title, message)))
+
+    jasna_app._set_gpu_support(AcceleratorVendor.AMD, False, False, False)
+
+    expected = [(t("wrong_build_warning_title"), t("wrong_build_warning_body", gpu=card))] if card else []
+    assert shown == expected
+    assert _logged_warnings(jasna_app) == [message for _title, message in expected]
+
+
 @pytest.mark.parametrize("leftover", ["c10.dll", None])
 def test_startup_warns_when_an_older_version_left_dlls_in_the_folder(jasna_app, monkeypatch, leftover):
     from tkinter import messagebox
 
     from jasna import system_requirements
-    from jasna.gui.locales import t
+    from jasna.locales import t
 
     monkeypatch.setattr(system_requirements, "leftover_install_dll", lambda: leftover)
     shown = []
@@ -213,7 +235,7 @@ def wizard_factory(tk_root, monkeypatch):
 
 @pytest.mark.parametrize("driver_ok,can_continue", [(None, True), (False, False)])
 def test_wizard_distinguishes_an_unverified_driver_from_an_old_one(wizard_factory, driver_ok, can_continue):
-    from jasna.gui.locales import t
+    from jasna.locales import t
     from jasna.gui.theme import Colors
 
     def checks(results):
@@ -268,7 +290,7 @@ def test_wizard_close_button_releases_the_user(wizard_factory) -> None:
 
 def test_wizard_stops_waiting_on_a_wedged_check_thread(wizard_factory, monkeypatch) -> None:
     from jasna.gui import wizard as wizard_module
-    from jasna.gui.locales import t
+    from jasna.locales import t
 
     monkeypatch.setattr(wizard_module, "_CHECKS_TIMEOUT_SECONDS", 0.0)
     release = threading.Event()
@@ -293,7 +315,7 @@ def test_wizard_stops_waiting_on_a_wedged_check_thread(wizard_factory, monkeypat
     (None, OSError("unreadable"), "license_chip_inactive"),
 ])
 def test_license_chip_names_how_jasna_checks_the_license(jasna_app, info, error, key):
-    from jasna.gui.locales import t
+    from jasna.locales import t
 
     jasna_app._header_bar._license_chip_ready(info, error)
     assert jasna_app._header_bar._license_chip.cget("text") == t(key)
@@ -354,7 +376,7 @@ def test_a_job_refused_for_an_unofficial_activation_shows_the_note(jasna_app, sh
 
 
 def test_a_failed_license_check_tells_the_user_why(jasna_app, shown_errors):
-    from jasna.gui.locales import t
+    from jasna.locales import t
     from jasna.gui.models import JobStatus
     from jasna.gui.processor import ProgressUpdate
 

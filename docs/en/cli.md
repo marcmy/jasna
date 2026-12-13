@@ -40,7 +40,7 @@ $env:TEMP = 'Z:\Temp'
 | Option | Default | Notes |
 | ------ | ------- | ----- |
 | `--version` | — | Print the Jasna version and exit. |
-| `--update` | — | Download the new Jasna version and exit. The update finishes a few seconds after Jasna closes. Works only from the version just before the new one; otherwise it shows the page to download the full release. |
+| `--update` | — | Install an available update after Jasna closes, or show where to download the full release. |
 | `--input` | — | Video, image, or folder. |
 | `--output` | — | Output file, or output folder when `--input` is a folder. `-` sends the video to another program; see [Piping to another encoder](#piping-to-another-encoder). |
 | `--output-pattern` | `{original}_out` | Name for each output in a folder job; `{original}` is the input name. |
@@ -54,23 +54,23 @@ $env:TEMP = 'Z:\Temp'
 
 | Option | Default | Notes |
 | ------ | ------- | ----- |
-| `--restoration-model-name` | `basicvsrpp` | Video restoration model: `basicvsrpp` (fast), `ltx-basic` (Basic Quality LTX: about 1.7x faster than `ltx`, slightly softer), `ltx` (Standard Quality LTX: more detail, much slower; recommended), `ltx-4step` (Good Quality: a bit more detail than `ltx`, about 1.5x slower), `ltx-8step` (High Quality: more detail than `ltx`, about 2.5x slower), `ltx-undistilled` (Top Quality: slightly better, about 5x slower than `ltx`) or `none` (no mosaic restoration; only improves the whole video, see [No restoration model](models.md#no-restoration-model)). See [Choosing models](models.md#restoration-model). |
+| `--restoration-model-name` | `basicvsrpp` | Video restoration model: `basicvsrpp` (fast), `ltx` (Standard Quality LTX: more detail, much slower; recommended), `ltx-4step` (Good Quality: a bit more detail than `ltx`, about 1.5x slower) or `none` (no mosaic restoration; only improves the whole video, see [No restoration model](models.md#no-restoration-model)). Older v1 LTX models: `ltx-basic` (Basic Quality v1: about 1.7x faster than `ltx`, softer), `ltx-v1` (Standard Quality v1), `ltx-4step-v1` (Good Quality v1), `ltx-8step` (High Quality v1: about 2.5x slower than `ltx`) and `ltx-undistilled` (Top Quality v1: about 5x slower). `ltx` and `ltx-4step` look better on most videos. See [Choosing models](models.md#restoration-model). |
 | `--restoration-model-path` | `model_weights/lada_mosaic_restoration_model_generic_v1.2.pth`, or `model_weights/ltx-restore` for LTX | Restoration weights (a folder for LTX). |
-| `--ltx-fast` / `--no-ltx-fast` | off | LTX: about 1.4x faster, slightly less detail. RTX 50-series only; other GPUs stop with an error. |
-| `--ltx-previous-models` / `--no-ltx-previous-models` | off | LTX: `ltx` and `ltx-4step` use their models from Jasna 0.12, if you prefer the old look. Other models do not change. |
-| `--ltx-large-canvas` / `--no-ltx-large-canvas` | off | LTX: more detail on large mosaics. Most videos have some, so a whole video can take up to about 3x longer. Needs about 9 GB of free VRAM, so 12 GB cards can use it; with less, those mosaics are restored normally. |
+| `--ltx-fast` / `--no-ltx-fast` | off | Speeds up the LTX step with slightly less detail. Available on RTX 50-series GPUs and DGX Spark. |
+| `--ltx-large-canvas` / `--no-ltx-large-canvas` | off | LTX: more detail on large mosaics. Most videos have some, so a whole video can take up to about 3x longer. For the VRAM it needs, see [LTX options](models.md#ltx-options). |
 | `--ltx-overlap` | `17` | LTX: frames shared between the chunks LTX restores: `17`, `25`, `33`, `41` or `49`. Fewer is faster when a mosaic stays on screen for more than 4 seconds; `33` is the older mode with more overlap. |
 | `--ltx-vae-encoder` | `auto` | LTX: how LTX reads the video: `full` (sharpest, slowest), `half` (faster) or `max` (fastest, a little softer). `auto`: `half` for `ltx-basic`, `full` for the others. Same as **LTX Encoder** in the app. |
 | `--ltx-vae-decoder` | `auto` | LTX: how LTX turns its result back into video: `full`, `half` or `max`, as above. `auto`: `max` for `ltx-basic`, `full` for the others. Same as **LTX Decoder** in the app. |
 | `--ltx-seed` | `20260923` | LTX: another seed gives a slightly different result; the same seed repeats it. |
 | `--ltx-trial` / `--no-ltx-trial` | off | LTX: test the speed without the model or a license. The video is not restored. |
-| `--ltx-auto-split` | off | LTX: big mosaics (at least this percent of the video height, e.g. `10`) with LTX, smaller ones with BasicVSR++. `--denoise` works on the small ones. See [LTX options](models.md#ltx-options). |
+| `--ltx-auto-split` | `9` | Use LTX when the longest side of a mosaic reaches this percentage of the video height. Count heights above 1080 as 1080. BasicVSR++ handles smaller mosaics. `0` restores every mosaic with LTX. `--denoise` works on the small ones. See [LTX options](models.md#ltx-options). |
 | `--compile-basicvsrpp` / `--no-compile-basicvsrpp` | on | Prepares BasicVSR++ for your GPU: about 3x faster, almost no extra VRAM. The first run takes 15–60 minutes. NVIDIA only. See [Tuning](tuning.md). |
 | `--max-clip-size` | `90` | Frames restored together. Bigger is steadier and faster but uses more VRAM. Use the biggest that fits. |
-| `--temporal-overlap` | `8` | Frames shared by neighboring clips, to hide flicker where they meet. `8`–`20` works well; must be less than half of `--max-clip-size`. |
+| `--temporal-overlap` | `8` | Frames shared by neighboring clips, to hide flicker where they meet. `8`–`20` works well; must be less than half of `--max-clip-size`. BasicVSR++ only. |
 | `--denoise` | `none` | Removes noise in restored areas: `low`, `medium`, `high`. |
 
-The `--ltx-*` options need `--restoration-model-name ltx-basic`, `ltx`, `ltx-4step`, `ltx-8step` or `ltx-undistilled`.
+The `--ltx-*` options need an LTX model: `--restoration-model-name ltx-basic`, `ltx`, `ltx-v1`, `ltx-4step`,
+`ltx-4step-v1`, `ltx-8step` or `ltx-undistilled`.
 `--no-compile-basicvsrpp` works only with `basicvsrpp` or `--ltx-auto-split`.
 
 ## Detection
@@ -110,7 +110,7 @@ restore options such as `--codec`, `--segments` or `--restoration-model-name`.
 | Option | Default | Notes |
 | ------ | ------- | ----- |
 | `--secondary-restoration` | `none` | `unet-4x` (NVIDIA or AMD), `tvai`, or `rtx-super-res` (NVIDIA). See [Models](models.md). |
-| `--rtx-scale` | `4` | RTX Super Res upscale factor (`2` or `4`). LTX always uses `2`. |
+| `--rtx-scale` | `4` | RTX Super Res upscale factor (`2` or `4`). BasicVSR++ only: LTX always uses `2`. |
 | `--rtx-quality` | `high` | `low`, `medium`, `high`, `ultra`. |
 | `--rtx-denoise` | `medium` | `none`, `low`, `medium`, `high`, `ultra`. |
 | `--rtx-deblur` | `none` | `none`, `low`, `medium`, `high`, `ultra`. |
@@ -156,8 +156,8 @@ Still images route here automatically; `--restoration-model-name` is video-only.
 
 ## Continuing jobs
 
-After Ctrl+C, an error or closing the app, run the same command again to
-continue an LTX job or a job with `--segments` from saved work. See [Pause and continue](models.md#pause-and-continue).
+Repeat the same command to continue from saved work. LTX and most range jobs
+can resume. See [Pause and continue](models.md#pause-and-continue).
 
 ## Encoding
 
@@ -167,13 +167,14 @@ continue an LTX job or a job with `--segments` from saved work. See [Pause and c
 | `--video-encoder` | `gpu` | `gpu` encodes on the graphics card, or on the CPU when the card can't encode the codec. `cpu` always uses the CPU: slower, works on every PC. See [Video encoder](advanced_processing.md#video-encoder). |
 | `--cq` | GPU/codec-specific | Video quality. Lower is better quality and a larger file. NVIDIA defaults: H.264 25, HEVC 28, AV1 35. AMD defaults: H.264 24, HEVC 25, AV1 16. CPU encoder: H.264 20, HEVC 22, AV1 30. |
 | `--encoder-settings` | — | Advanced settings as a JSON object or comma-separated `key=value` pairs, e.g. `{"rc-lookahead":32}` or `rc-lookahead=32,bf=4`. See below. |
+| `--split-encode` | off | Split each frame over the 2 or 3 video encoders of NVIDIA cards that have more than one (for example RTX 4090 and 5090). Much faster at 8K and other very large videos, slightly lower quality for the same file size. Only NVIDIA with HEVC or AV1; other encoders ignore it. Also in the app: **Split Encoding** in the **Output** tab (**Expert** view). See [Split encoding](advanced_processing.md#split-encoding). |
 | `--lut` | — | `.cube` color LUT (1D or 3D) applied as the video is written. Also in the app: **Color LUT** in the **Output** tab. |
 | `--sharpen` | `0` | Sharpen the picture before encoding, from `0` (off) to `1` (strongest). Matches ffmpeg's `cas` filter, so no second pass is needed. See [Advanced processing](advanced_processing.md). |
 | `--deinterlace` | `off` | `fast` removes the comb lines of interlaced video while reading it; `double` also makes a frame of each field (smoother motion, twice the frames, about twice as long); `off` keeps them. Only interlaced videos are changed. Interlaced videos can't be restored in parts with `--segments`. See [Advanced processing](advanced_processing.md#interlaced-video). |
 | `--retarget-high-fps` | auto | 60 → 30 FPS (and 59.94 → 29.97) by keeping every second frame. `auto`: only with LTX; `on`: every model; `off`: keep the full rate. Other rates unchanged; audio stays in sync. With `--segments`, `auto` keeps the full rate and `on` is not allowed. Not with `--stream`. |
 | `--frame-generation` | `none` | `2x` doubles the frame rate for smoother motion with NVIDIA RTX Video Frame Generation. Needs an RTX 40-series or newer GPU. Audio and length stay the same. Not available with `--stream` or `--segments`. |
 | `--fmp4` | off | Play `.mp4`/`.mov` output while it is still being made; it also survives an interrupted job. Not available with `--stream` or `--segments`. See [Advanced processing](advanced_processing.md). |
-| `--segments` | — | Restore only these ranges of one video, in seconds or `mm:ss`, e.g. `10-25,01:10-01:30.5`. Cannot be combined with `--stream`, `--retarget-high-fps on`, `--fmp4`, `--frame-generation`, `--deinterlace double` or `--upscale`, or with image or folder input. See [Segments](segments.md). |
+| `--segments` | — | Restore only these ranges of one video, in seconds or `mm:ss`, e.g. `10-25,01:10-01:30.5`. Cannot be combined with `--stream`, `--retarget-high-fps on`, `--fmp4`, `--frame-generation`, `--deinterlace double` or `--upscale`, or with image or folder input. `auto` scans videos or folders and skips videos when the scan finds no mosaics. Some settings restore the whole video. See [Segments](segments.md). |
 | `--working-directory` | output dir | Where temporary files and saved progress are written. See [Segments](segments.md). |
 
 ### Choosing a codec
@@ -256,9 +257,11 @@ Per-codec extras:
 
 | Codec | Extra keys |
 | ----- | ---------- |
-| `hevc` | `profile` (`main10` — default; `main` gives 8-bit video for older players and devices), `tier` |
+| `hevc` | `profile` (`main10` — default; `main` gives 8-bit video for older players and devices), `tier`, `split_encode_mode` |
 | `h264` | `profile` (`baseline`, `main`, `high` — default `high`), `coder` (`cabac`/`cavlc`) |
-| `av1` | `tier`, `tile-rows`, `tile-columns` (parallelize decode of large frames) |
+| `av1` | `tier`, `tile-rows`, `tile-columns` (parallelize decode of large frames), `split_encode_mode` |
+
+`split_encode_mode` (`disabled`, `auto`, `forced`, `2`, `3`) splits each frame over the card's video encoders; `--split-encode` sets `forced`.
 
 </details>
 
@@ -351,7 +354,7 @@ jasna --input in.mp4 --output - | ffmpeg -i - -i in.mp4 -map 0:v -map 1:a? -c:v 
 
 Limits: constant frame rate videos only, one video file as input, and no
 `--segments`, `--stream`, `--fmp4`, `--codec`,
-`--video-encoder`, `--cq`, `--encoder-settings` or `--post-export-video-command`.
+`--video-encoder`, `--cq`, `--encoder-settings`, `--split-encode` or `--post-export-video-command`.
 LTX keeps its saved work in the current folder, or in `--working-directory`,
 named after the input video.
 
@@ -359,7 +362,7 @@ named after the input video.
 
 | Option | Default | Notes |
 | ------ | ------- | ----- |
-| `--stream` | off | HLS streaming mode, no file output. See [Streaming](streaming.md). |
+| `--stream` | off | HLS streaming mode, no file output. Always H.264 from the GPU encoder; needs a constant frame rate video. Not with `--codec`, `--video-encoder`, `--cq` or `--encoder-settings`. See [Streaming](streaming.md). |
 | `--stream-host` | `0.0.0.0` | Address to listen on. `0.0.0.0` lets other devices on your network open the player; `127.0.0.1` allows only this PC. |
 | `--stream-port` | `8765` | HTTP port. |
 | `--stream-segment-duration` | `4.0` | HLS segment length in seconds. |
@@ -388,7 +391,7 @@ To replace the file, use a script with a temporary file. `ffmpeg` must be on
 | Option | Notes |
 | ------ | ----- |
 | `--license-code CODE` | Activate, then exit (or keep going if you also give `--input`). PCs with a TPM 2.0 chip then work offline; others check online while supporter models run. `JASNA_LICENSE_CODE` works too and keeps the code out of the command line; Jasna uses it only on a PC that is not activated yet. |
-| `--online` | With `--license-code` or `JASNA_LICENSE_CODE`: check the license online instead of working offline. Use it on rented or shared PCs, so they never keep one of your 3 devices. |
+| `--online` | With `--license-code` or `JASNA_LICENSE_CODE`: check the license online instead of working offline. Use it on rented or shared PCs, so they never keep one device of your License code. |
 | `--activation-status` | Show whether Jasna is activated and which of your devices are in use, then exit. Exits with 1 when Jasna is not activated. |
 
 ```bash

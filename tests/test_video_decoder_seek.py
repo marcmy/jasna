@@ -1,10 +1,11 @@
 """Test VideoReader seek behavior on sample videos."""
 import pytest
 import torch
+from conftest import requires_gpu
 from jasna.media.probe import get_video_meta_data
 from jasna.media.video_decoder import VideoReader
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+pytestmark = requires_gpu
 
 SAMPLE_VIDEOS = [
     "assets/test_clip1_1080p.mp4",
@@ -38,7 +39,7 @@ class TestSeekBehavior:
         seek_ts = seek_frame / metadata.video_fps
         all_pts = []
         with VideoReader(video_path, batch_size=24, device=device, metadata=metadata, deinterlace="off") as reader:
-            for batch, pts in reader.frames(seek_ts=seek_ts):
+            for _batch, pts in reader.frames(seek_ts=seek_ts):
                 all_pts.extend(pts)
                 if len(all_pts) >= 72:
                     break

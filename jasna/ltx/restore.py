@@ -20,10 +20,11 @@ that directory to resume; previews and speed tests use temporary directories.
 
 from __future__ import annotations
 
+import itertools
 import logging
 import threading
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -33,13 +34,21 @@ import numpy as np
 import torch
 
 from jasna.accelerator import release_blas_workspaces
+from jasna.gpu_memory import gpu_refused_allocation, stall_memory
 from jasna.ltx import speed
 from jasna.ltx.compose_pass import compose_span
-from jasna.ltx.encode_pass import encode_span
-from jasna.ltx.inference import BrokenResultError, ModelRuntime
+from jasna.ltx.encode_pass import encode_spans, encoded_frames, encoder_graphs, graph_sharing_window_seconds
+from jasna.ltx.inference import BrokenResultError, ModelRuntime, broken_positions
 from jasna.ltx.model_files import LtxModelFiles
 from jasna.ltx.plan import TrackPlan, ltx_plans, plan_summary, plan_video, plan_window_lines
-from jasna.ltx.progress import SPEED_TEST_FRAMES, Progress, StageBar, timing_marks
+from jasna.ltx.progress import (
+    SPEED_TEST_FRAMES,
+    SPEED_TEST_MIN_FRAMES,
+    Progress,
+    StageBar,
+    StallWatch,
+    timing_marks,
+)
 from jasna.ltx.regions import regions_per_frame
 from jasna.ltx.resume_files import (
     LatentStore,
@@ -64,7 +73,8 @@ from jasna.ltx.spans import (
 )
 from jasna.ltx.super_res import LtxSuperRes
 from jasna.ltx.tracks import Region
-from jasna.ltx.vram_budget import DecodeBudget, free_vram_budget
+from jasna.ltx.vram_budget import DecodeBudget, FixedDecodeBudget, free_vram_budget
+from jasna.ltx.windows import WINDOW_HOP
 from jasna.mosaic.detections import Detections
 from jasna.os_utils import atomic_write, scratch_folder
 from jasna.tracking.scene_detector import SceneCutDetector
@@ -91,17 +101,19 @@ def scan_span(
     min_duration: int,
     frame_numbers: FrameNumbers,
     basicvsrpp_below: float | None,
+    scene_detection: bool,
 ) -> list[list[TrackPlan]]:
     """The track plans of each segment, frame indices counted from the segment's first frame.
     Each plan is logged, its windows (debug) in ``frame_numbers`` of the whole input."""
     regions: list[list[list[Region]]] = [[] for _ in segments]
     cuts: list[set[int]] = [set() for _ in segments]
     input_frames: list[list[int]] = [[] for _ in segments]
-    scenes = [SceneCutDetector() for _ in segments]
+    scenes = [SceneCutDetector() if scene_detection else None for _ in segments]
     for owner, batch, pts in segment_batches(frames(), segments, batch_size):
         check_cancel(cancel)
         if owner is not None:
-            cuts[owner].update(len(regions[owner]) + offset for offset in scenes[owner].find_cuts(batch))
+            if scenes[owner] is not None:
+                cuts[owner].update(len(regions[owner]) + offset for offset in scenes[owner].find_cuts(batch))
             regions[owner].extend(regions_per_frame(detector(batch, target_hw=(frame_h, frame_w)), frame_h, frame_w))
             input_frames[owner].extend(frame_numbers.frame_number(p) for p in pts)
         bar.update(len(batch))
@@ -126,22 +138,54 @@ def scan_span(
     return plans
 
 
-def denoise_track(
-    plan: TrackPlan, transformer: LtxTransformer, references: LatentStore, *, seed: int, advance: Callable[[int], None]
+DENOISE_BATCH_WINDOWS = 32
+"""Windows of consecutive tracks denoised in one call: a step then fetches each transformer
+block once for all of them (a streamed block crosses PCIe once), not once per track. Also
+the most work a cancelled run denoises again."""
+
+
+def track_batches(plans: Sequence[TrackPlan]) -> Iterator[list[TrackPlan]]:
+    """Consecutive tracks of one canvas and window hop, up to ``DENOISE_BATCH_WINDOWS`` windows
+    together; a longer track goes alone."""
+    batch: list[TrackPlan] = []
+    for plan in plans:
+        windows = sum(len(p.windows) for p in batch) + len(plan.windows)
+        same = batch and (batch[0].windows[0].canvas, batch[0].window_hop) == (plan.windows[0].canvas, plan.window_hop)
+        if batch and (not same or windows > DENOISE_BATCH_WINDOWS):
+            yield batch
+            batch = []
+        batch.append(plan)
+    if batch:
+        yield batch
+
+
+def denoise_tracks(
+    plans: Sequence[TrackPlan], transformer: LtxTransformer, references: LatentStore, *, seed: int,
+    advance: Callable[[int], None],
 ) -> list[torch.Tensor]:
-    """The final latents of one track's windows, in window order. Latents that are not all finite
-    raise ``BrokenResultError`` before any of the track is stored, so a resume denoises it again."""
-    latents = transformer.denoise_chain(
-        [references.get(w.index) for w in plan.windows],
-        [seed] * len(plan.windows),
-        plan.window_hop,
-        advance,
-    )
-    # host tensors (both runtimes return them), so this check waits for no GPU work
-    broken = [window.index for window, latent in zip(plan.windows, latents) if not torch.isfinite(latent).all()]
+    """The final latents of the windows of ``plans`` (one ``track_batches`` batch), in window order,
+    as the runtime saves them. Latents that are not all finite raise ``BrokenResultError`` before
+    any is stored, so a resume denoises these tracks again."""
+    windows = [window for plan in plans for window in plan.windows]
+    chain_starts = set(itertools.accumulate((len(plan.windows) for plan in plans[:-1]), initial=0))
+    try:
+        latents = transformer.denoise_chain(
+            [references.get(w.index) for w in windows],
+            [seed] * len(windows),
+            plans[0].window_hop,
+            advance,
+            chain_starts,
+        )
+    except BrokenResultError as error:  # the worker checked its windows
+        broken = error.positions
+    else:
+        broken = broken_positions(latents)
     if broken:
-        logger.error("LTX denoise gave non-finite latents: track %d, windows %s", plan.track_id, broken)
-        raise BrokenResultError()
+        logger.error(
+            "LTX denoise gave non-finite latents: tracks %s, windows %s",
+            [plan.track_id for plan in plans], [windows[position].index for position in broken],
+        )
+        raise BrokenResultError(broken)
     return latents
 
 
@@ -149,10 +193,12 @@ def denoise_track(
 class BasicvsrppRouting:
     """Tracks whose largest mosaic side stays under ``below`` of the frame height go to
     BasicVSR++: ``restore`` turns a window's uint8 ``[F, 3, 256, 256]`` crops on the GPU into
-    restored ones."""
+    restored ones. ``release`` frees its VRAM once the encode pass is over (the denoise pass
+    keeps more blocks on the GPU and the decoder needs fewer tiles); ``restore`` loads it again."""
 
     below: float
     restore: Callable[[torch.Tensor], torch.Tensor]
+    release: Callable[[], None]
 
 
 @dataclass(frozen=True)
@@ -160,7 +206,7 @@ class LtxRender:
     """What every pass needs besides the spans: the detector, the model files, the frame
     size, where a stereo VR frame keeps its eyes (None for flat video), detection batch
     size, the 768 px decision, the frames between window starts, the decode budget per
-    canvas and its name (decode tiling follows the budget, so it keys the speed profile),
+    canvas, the speed profile key (``speed.model_profile_key``; decode tiling follows the budget, so the key names it),
     the GPU, the speed profile file (``speed.py``), the max detection gap a track bridges
     (``track_max_gap``), the fewest frames a kept track spans, the super resolution of
     windows compose enlarges (``super_res.py``), if any, the VR fisheye/gnomonic
@@ -176,7 +222,7 @@ class LtxRender:
     large_canvas: bool
     window_hop: int
     budget: DecodeBudget
-    budget_name: str
+    speed_key: str
     device: torch.device
     speed_profile: Path
     max_gap: int
@@ -185,6 +231,7 @@ class LtxRender:
     vr_projector: RegionProjector | None
     frame_numbers: FrameNumbers
     routing: BasicvsrppRouting | None
+    scene_detection: bool
 
 
 @dataclass(frozen=True)
@@ -226,6 +273,7 @@ def prepare_spans(
         _settle(worker_ready)
         raise
     finals = final_stores(prepared, directory)
+    _forget_unreadable_saves(prepared, finals, runtime, worker_ready, progress=progress, cancel=cancel)
     pending = []
     reused: Counter[int] = Counter()  # full windows per canvas
     for p, span_finals in zip(prepared, finals):
@@ -256,22 +304,77 @@ def prepare_spans(
                     saved_frames(p.span, directory) for p, encode in zip(prepared, encoded) if not encode
                 )
                 bar.reuse(reused_frames, reused_frames, reused)
-                for p, encode in zip(pending, encoded):
-                    if encode:
-                        encode_span(
-                            p.span.frames, p.span.segments, p.plans, encoder, p.references,
-                            batch_size=render.batch_size, device=render.device, bar=bar, cancel=cancel,
-                            projector=render.vr_projector,
-                            basicvsrpp=render.routing.restore if render.routing is not None else None,
-                        )
+                # Ranges must match a standalone seed preview. Padding to another range's graph changes rounding.
+                segment = isinstance(render.budget, FixedDecodeBudget)
+                window_frames = encoded_frames(
+                    [plan for p in pending for segment_plans in p.plans for plan in segment_plans],
+                    (lambda _canvas: 0.0) if segment else graph_sharing_window_seconds(render.device, bar),
+                    bar.encoder_graph_seconds(),
+                )
+                bar.runs_graphs(encoder_graphs(render.device, window_frames))
+                encode_spans(
+                    ((p.span, p.plans, p.references) for p, encode in zip(pending, encoded) if encode),
+                    encoder, batch_size=render.batch_size, device=render.device, bar=bar, cancel=cancel,
+                    projector=render.vr_projector,
+                    basicvsrpp=render.routing.restore if render.routing is not None else None,
+                    encoded_frames=window_frames,
+                )
         finally:
             del encoder
             runtime.unload_encoder()
     else:
         if reused:
             progress.skip_saved("encode")
+        else:
+            progress.skip("encode")
         _settle(worker_ready)
+    if render.routing is not None:
+        render.routing.release()
+        if render.device.type == "cuda":
+            torch.cuda.empty_cache()
     return prepared
+
+
+SAVED_WINDOWS_PER_CHECK = 32
+"""Saved windows read and checked at once: a long track's whole set could take gigabytes."""
+
+
+def _forget_unreadable_saves(
+    prepared: Sequence[PreparedSpan], finals: Sequence[tuple[LatentStore, ...]], runtime: ModelRuntime,
+    worker_ready: Future | None, *, progress: Progress, cancel: threading.Event,
+) -> None:
+    """Deletes every saved track ``runtime`` cannot decode any more (an older version's save, for one), so it is
+    encoded and denoised again as if it had never been saved."""
+    saved = [
+        (plan, store)
+        for p, stores in zip(prepared, finals) for plans, store in zip(p.plans, stores)
+        for plan in ltx_plans(plans) if store.has_track(plan)
+    ]
+    if not saved:
+        return
+    if worker_ready is not None:
+        worker_ready.result()
+    # Fill batches across segments so short tracks do not each pay for a worker round trip.
+    total = sum(len(plan.windows) for plan, _ in saved)
+    windows = ((i, w.index) for i, (plan, _) in enumerate(saved) for w in plan.windows)
+    unreadable = set()
+    done = 0
+    progress.checking_saves(done, total)
+    logger.info("LTX resume: checking %d saved windows", total)
+    for batch in itertools.batched(windows, SAVED_WINDOWS_PER_CHECK):
+        check_cancel(cancel)
+        readable = runtime.readable_saves([saved[i][1].get(index) for i, index in batch])
+        unreadable.update(i for (i, _), ok in zip(batch, readable, strict=True) if not ok)
+        done += len(batch)
+        progress.checking_saves(done, total)
+        if done == total or done % 1024 == 0:
+            logger.info("LTX resume: checked %d/%d saved windows", done, total)
+    for i in unreadable:
+        plan, store = saved[i]
+        store.forget_track(plan)
+    if unreadable:
+        logger.debug("LTX resume: %d of %d saved tracks are not readable here and are denoised again",
+                     len(unreadable), len(saved))
 
 
 def _planned_windows(prepared: PreparedSpan) -> int:
@@ -321,6 +424,7 @@ def _scan_spans(
                     large_canvas=render.large_canvas, window_hop=render.window_hop, bar=bar, cancel=cancel,
                     max_gap=render.max_gap, min_duration=render.min_duration, frame_numbers=render.frame_numbers,
                     basicvsrpp_below=render.routing.below if render.routing is not None else None,
+                    scene_detection=render.scene_detection,
                 )
                 check_cancel(cancel)
                 with atomic_write(plan_path(span, directory), "wb") as stream:
@@ -369,17 +473,21 @@ def denoise_spans(
         bar.reuse(len(reused) * len(transformer.conditions), 0, reused_work)
         for p, span_finals in zip(prepared, finals):
             for segment, segment_plans, references, store in zip(p.span.segments, p.plans, p.references, span_finals):
-                for plan in ltx_plans(segment_plans):
+                pending = [
+                    plan for plan in ltx_plans(segment_plans) if keep_references or not store.has_track(plan)
+                ]
+                for batch in track_batches(pending):
                     check_cancel(cancel)
-                    if not keep_references and store.has_track(plan):
-                        continue
-                    advance = bar.track(plan.windows[0].canvas, plan.windows[0].frames, len(transformer.conditions))
-                    latents = denoise_track(plan, transformer, references, seed=segment.seed, advance=advance)
-                    for window, latent in zip(plan.windows, latents):
+                    windows = [window for plan in batch for window in plan.windows]
+                    advance = bar.tracks(windows[0].canvas, [w.frames for w in windows], len(transformer.conditions))
+                    latents = denoise_tracks(batch, transformer, references, seed=segment.seed, advance=advance)
+                    for window, latent in zip(windows, latents, strict=True):
                         store.put(window.index, latent)
+                    del latent, latents
                     if not keep_references:
-                        store.commit_track(plan)
-                        for window in plan.windows:
+                        for plan in batch:
+                            store.commit_track(plan)
+                        for window in windows:
                             references.delete(window.index)
 
 
@@ -392,6 +500,10 @@ def compose_spans(
     progress: Progress,
     cancel: threading.Event,
 ) -> None:
+    # CUDA caches blocks per stream. Reuse them across spans instead of filling the stream pool.
+    cuda = render.device.type == "cuda"
+    decode_stream = torch.cuda.Stream(render.device) if cuda else None
+    frame_stream = torch.cuda.Stream(render.device, priority=-1) if cuda else None
     with progress.bar("compose", progress.frames, marks=timing_marks(decoder)) as bar:
         for p, span_finals in zip(prepared, finals):
             compose_span(
@@ -400,6 +512,8 @@ def compose_spans(
                 decoder,
                 span_finals,
                 p.references,
+                decode_stream=decode_stream,
+                frame_stream=frame_stream,
                 frame_h=render.frame_h,
                 batch_size=render.batch_size,
                 budget=render.budget,
@@ -437,21 +551,18 @@ class _DiscardedFrames:
         pass
 
 
-def _first_frames(frames: FrameSource, count: int) -> FrameSource:
+def _first_frames(spans: Sequence[LtxSpan], count: int) -> FrameSource:
     def first() -> FrameBatches:
         left = count
-        with closing(frames()) as batches:
-            for batch, pts in batches:
-                yield batch[:left], pts[:left]
-                left -= len(pts)
-                if left <= 0:
-                    return
+        for span in spans:
+            with closing(span.frames()) as batches:
+                for batch, pts in batches:
+                    yield batch[:left], pts[:left]
+                    left -= len(pts)
+                    if left <= 0:
+                        return
 
     return first
-
-
-def _profile_key(render: LtxRender) -> str:
-    return speed.profile_key(torch.cuda.get_device_name(render.device), render.files.transformer_name, render.budget_name)
 
 
 def restore_spans(
@@ -462,33 +573,55 @@ def restore_spans(
     and write each span's frames to a writer of its own (closed once the span is written);
     plans and latents are kept in ``resume_dir`` to resume.
     Without a speed profile for this GPU and model, a speed test runs first in a temporary
-    directory under ``work_dir``: the first frames of the first span with two made-up mosaics,
-    restored and thrown away, so the run's time left is known once its scan has planned it."""
-    if not speed.load_rates(render.speed_profile, _profile_key(render)):
-        logger.info("LTX speed test: no speed profile for this GPU and model yet")
+    directory under ``work_dir``: the first frames across spans with two made-up mosaics,
+    restored and thrown away, so the run's time left is known once its scan has planned it.
+    A video under ``SPEED_TEST_MIN_FRAMES`` runs without it, and without a profile it leaves
+    none: its few windows would give a profile that stops the test of a later long video
+    without estimating it."""
+    rates = speed.load_rates(render.speed_profile, render.speed_key)
+    canvases = {512: 1.0, 768: 1.0} if render.large_canvas else {512: 1.0}
+    profiled = speed.pass_estimates(rates, speed.Work(1, 1.0, canvases, 1.0)) is not None
+    if not profiled and progress.frames >= SPEED_TEST_MIN_FRAMES:
+        profiled = True
+        logger.info("LTX speed test: missing or incomplete speed profile for this GPU and model")
         speed_test = LtxSpan(
-            _first_frames(spans[0].frames, SPEED_TEST_FRAMES),
+            _first_frames(spans, SPEED_TEST_FRAMES),
             (LtxSegment(*WHOLE_VIDEO_PTS, 0),),
             _DiscardedFrames,
         )
         with scratch_folder(work_dir, ".ltx-") as temp:
             _restore_spans(
                 [speed_test],
-                replace(render, detector=_SpeedTestMosaics(), routing=None),
+                replace(
+                    render, detector=_SpeedTestMosaics(), routing=None, window_hop=WINDOW_HOP,
+                    scene_detection=False, min_duration=0,
+                ),
                 temp,
                 progress=progress.speed_test(),
                 cancel=cancel,
                 runtime=runtime,
             )
     resume_dir.mkdir(parents=True, exist_ok=True)
-    _restore_spans(spans, render, resume_dir, progress=progress, cancel=cancel, runtime=runtime)
+    _restore_spans(
+        spans, render, resume_dir, progress=progress, cancel=cancel, runtime=runtime, learn_speed=profiled
+    )
 
 
 def _restore_spans(
     spans: Sequence[LtxSpan], render: LtxRender, directory: Path, *, progress: Progress, cancel: threading.Event,
-    runtime: ModelRuntime,
+    runtime: ModelRuntime, learn_speed: bool = True,
 ) -> None:
-    profile_key = _profile_key(render)
+    with StallWatch(progress):
+        _run_passes(
+            spans, render, directory, progress=progress, cancel=cancel, runtime=runtime, learn_speed=learn_speed
+        )
+
+
+def _run_passes(
+    spans: Sequence[LtxSpan], render: LtxRender, directory: Path, *, progress: Progress, cancel: threading.Event,
+    runtime: ModelRuntime, learn_speed: bool,
+) -> None:
+    profile_key = render.speed_key
     progress.expect(speed.load_rates(render.speed_profile, profile_key))
     torch.cuda.reset_peak_memory_stats(render.device)
     blocks = None
@@ -509,18 +642,25 @@ def _restore_spans(
                 # after a restart this skips the tracks already saved, as a resume does
                 denoise_spans(prepared, finals, transformer, keep_references=False, progress=progress, cancel=cancel)
                 break
-            except BrokenResultError as error:
-                if not runtime.restart_after(error):
+            except Exception as error:
+                if not isinstance(error, BrokenResultError) and not gpu_refused_allocation(error):
+                    raise
+                if not runtime.restart_after(error, denoising=True):
                     raise
             finally:
                 del transformer
                 runtime.unload_transformer()
     elif windows:
         progress.skip_saved("denoise")
+    else:
+        progress.skip("denoise")
     progress.begin("compose")
     decoder = runtime.load_decoder() if windows else None
     try:
         compose_spans(prepared, finals, decoder, render, progress=progress, cancel=cancel)
+    except MemoryError:
+        logger.error("LTX compose ran out of system memory (%s). Free RAM and resume one job at a time.", stall_memory())
+        raise
     finally:
         del decoder
         runtime.unload_decoder()
@@ -528,7 +668,7 @@ def _restore_spans(
     peak_vram_bytes = runtime.peak_vram_bytes()
     for line in progress.summary(profile_key, peak_vram_bytes, blocks):
         logger.info(line)
-    if windows and not resuming:
+    if windows and not resuming and learn_speed:
         speed.save_rates(render.speed_profile, profile_key, progress.learned_rates())
 
 
@@ -557,6 +697,8 @@ def restore_video(
     vr_projector: RegionProjector | None,
     frame_numbers: FrameNumbers,
     routing: BasicvsrppRouting | None,
+    scene_detection: bool,
+    speed_key: str,
     runtime: ModelRuntime,
 ) -> None:
     """Restore every mosaic of the video ``frames`` yields as one segment. ``large_canvas``
@@ -574,7 +716,7 @@ def restore_video(
             large_canvas=large_canvas,
             window_hop=window_hop,
             budget=free_vram_budget(device),
-            budget_name="free VRAM",
+            speed_key=speed_key,
             device=device,
             speed_profile=speed_profile,
             max_gap=max_gap,
@@ -583,6 +725,7 @@ def restore_video(
             vr_projector=vr_projector,
             frame_numbers=frame_numbers,
             routing=routing,
+            scene_detection=scene_detection,
         ),
         work_dir=work_dir,
         progress=progress,

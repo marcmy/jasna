@@ -9,6 +9,7 @@ import pytest
 import torch
 from av.video.reformatter import Colorspace as AvColorspace
 
+from conftest import requires_gpu
 from factories import video_metadata
 from jasna.accelerator import (
     AcceleratorVendor,
@@ -158,6 +159,7 @@ def test_streaming_encoder_selects_amf(monkeypatch, tmp_path) -> None:
 
     monkeypatch.setattr(module, "find_executable", lambda _name: "/ffmpeg")
     monkeypatch.setattr(module, "vendor_for_device", lambda _device: AcceleratorVendor.AMD)
+    monkeypatch.setattr(module, "gpu_encoder_failure", lambda _device, _codec: None)
     popen = MagicMock(stderr=[], returncode=0)
     monkeypatch.setattr(module.subprocess, "Popen", MagicMock(return_value=popen))
     encoder = module.StreamingEncoder(tmp_path, 4.0, _metadata(), "missing.mp4", torch.device("cuda:0"))
@@ -169,7 +171,7 @@ def test_streaming_encoder_selects_amf(monkeypatch, tmp_path) -> None:
     assert "h264_nvenc" not in cmd
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@requires_gpu
 def test_yuv_eager_converter_runs_on_gpu_planes(monkeypatch) -> None:
     import jasna.media.yuv_to_rgb as module
 
@@ -319,7 +321,7 @@ def test_rfdetr_torch_runner_loads_the_checkpoint_once_weights_only(monkeypatch,
     assert state["interpolated_to"] == 48
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@requires_gpu
 def test_rfdetr_torch_runner_load_failure_exits_without_a_teardown_crash(tmp_path) -> None:
     pytest.importorskip("rfdetr")
     weights = tmp_path / "rfdetr-v6.pt"

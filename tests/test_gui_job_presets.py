@@ -13,7 +13,7 @@ from jasna.gui import engine_preflight, preset_bar
 from jasna.gui.engine_preflight import EnginePreflightResult
 from jasna.gui.gpu_support import GpuSupport, fit_to_gpu
 from jasna.gui.job_list_item import shorten_to_width
-from jasna.gui.locales import t
+from jasna.locales import t
 from jasna.gui.models import AppSettings, JobItem, JobStatus, job_settings
 from jasna.gui.queue_panel import QueuePanel
 from jasna.gui.saved_queue import load_queue
@@ -145,7 +145,7 @@ def test_deleting_a_preset_moves_its_videos_back_to_the_current_settings(jasna_a
 def test_a_preset_picked_while_the_queue_runs_must_pass_the_start_checks(
     jasna_app, fake_job_pipelines, tmp_path, monkeypatch
 ) -> None:
-    monkeypatch.setattr(engine_preflight, "run_engine_preflight", lambda _settings: EnginePreflightResult(requirements=()))
+    monkeypatch.setattr(engine_preflight, "run_engine_preflight", lambda _settings, _jobs: EnginePreflightResult(requirements=()))
     errors: list[str] = []
     monkeypatch.setattr(messagebox, "showerror", lambda _title, message, **_kwargs: errors.append(message))
     jasna_app._preset_manager.create_preset("Broken", AppSettings(post_export_action="command", post_export_command=""))
@@ -205,6 +205,7 @@ def test_saved_preset_drops_what_this_gpu_cannot_use(gpu, changes) -> None:
 
 def test_pinned_preset_is_fitted_to_this_gpu_like_the_settings_panel(jasna_app, monkeypatch) -> None:
     monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setattr("platform.release", lambda: "6.8.0-generic")
     jasna_app._preset_manager.create_preset("Night", replace(NIGHT, upscale_model="dlss5"))
 
     assert jasna_app._presets_for_this_gpu()["Night"] == NIGHT

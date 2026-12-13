@@ -11,9 +11,9 @@ from contextlib import closing
 
 import torch
 
+from jasna.gpu_memory import log_memory_decision
 from jasna.ltx.compose import Candidate, composite_frame
 from jasna.ltx.inference import (
-    GPU_WINDOWS_MIN_FREE_BYTES,
     PendingReply,
     WorkerDecoder,
     decoded_frames,
@@ -25,7 +25,8 @@ from jasna.ltx.progress import StageBar
 from jasna.ltx.resume_files import LatentStore
 from jasna.ltx.spans import LtxSpan, check_cancel, segment_batches
 from jasna.ltx.super_res import LtxSuperRes, enlarged_windows, upscaled_crop
-from jasna.ltx.vram_budget import DecodeBudget
+from jasna.ltx.vram_budget import DecodeBudget, FixedDecodeBudget, FreeVramBudget
+from jasna.memory_costs import GPU_WINDOWS_MIN_FREE
 from jasna.vr_projection import RegionProjector
 
 DECODE_AHEAD = 2
@@ -35,27 +36,43 @@ memory (~95 MB each at 512 px)."""
 
 GPU_DECODE_AHEAD = 16
 """Windows kept decoding or decoded ahead while they wait on the GPU (from
-``GPU_WINDOWS_MIN_FREE_BYTES`` of budget on): enough for the decoder to work through stretches
+``GPU_WINDOWS_MIN_FREE`` of budget on): enough for the decoder to work through stretches
 with few windows, where the frames run at video decode and encode speed, instead of waiting."""
 
 
 def _decode_free_bytes(budget: DecodeBudget, canvas: int, empty_caches: Callable[[], None]) -> int:
-    """The budget a window decodes with. Under ``GPU_WINDOWS_MIN_FREE_BYTES`` the allocators' cached
-    blocks go back to the driver first, so they count as free; from it on, freeing them (which
-    waits for the whole GPU) would change neither the tile layout nor where the window waits, so
-    they stay cached."""
-    free = budget(canvas)
-    if free < GPU_WINDOWS_MIN_FREE_BYTES:
+    """The budget a window decodes with. Under ``GPU_WINDOWS_MIN_FREE`` the allocators' cached
+    blocks go back to the driver first, so they count as free; from it on, and for a budget that
+    never reads the free VRAM (segments), freeing them (which waits for the whole GPU) would
+    change neither the tile layout nor where the window waits, so they stay cached."""
+    fixed = isinstance(budget, FixedDecodeBudget)
+    free, figures = _granted(budget, canvas)
+    read = free
+    emptied = free < GPU_WINDOWS_MIN_FREE.bytes and not fixed
+    if emptied:
         empty_caches()
-        free = budget(canvas)
+        free, figures = _granted(budget, canvas)
+    log_memory_decision("decode budget", free, canvas=f"{canvas}px", kind="fixed" if fixed else "free", read=read,
+                        emptied=emptied, **figures)
     return free
+
+
+def _granted(budget: DecodeBudget, canvas: int) -> tuple[int, dict[str, int]]:
+    """``budget`` for a ``canvas`` window, with the figures of the reading a free-VRAM budget took."""
+    if isinstance(budget, FreeVramBudget):
+        granted, reading = budget.granted(canvas)
+        return granted, reading.figures()
+    return budget(canvas), {}
 
 
 def _held_device(device: torch.device, free: int) -> torch.device:
     """Where a decoded window waits: in host memory while its budget is under
-    ``GPU_WINDOWS_MIN_FREE_BYTES``, since a frame can need every open window of its tracks and
+    ``GPU_WINDOWS_MIN_FREE``, since a frame can need every open window of its tracks and
     holding them on the GPU would shrink the next decode's budget; from there on on the GPU."""
-    return device if device.type == "cuda" and free >= GPU_WINDOWS_MIN_FREE_BYTES else torch.device("cpu")
+    held = device if device.type == "cuda" and free >= GPU_WINDOWS_MIN_FREE.bytes else torch.device("cpu")
+    log_memory_decision("decoded window place", "gpu" if held.type == "cuda" else "host", budget=free,
+                        needs=GPU_WINDOWS_MIN_FREE.bytes)
+    return held
 
 
 def _decode_window(
@@ -64,7 +81,7 @@ def _decode_window(
     """Decoded window as uint8 ``[F, 3, S, S]``, held where ``_held_device`` says."""
     free = _decode_free_bytes(budget, canvas, torch.cuda.empty_cache)
     with torch.inference_mode():
-        return decoded_frames(decoder, latent, seed, free, device).to(_held_device(device, free))
+        return decoded_frames(decoder, latent, seed, free, device, limit_cache=False).to(_held_device(device, free))
 
 
 def _send_window_decode(
@@ -73,14 +90,11 @@ def _send_window_decode(
     """Send one window to the worker's decoder and return, with its budget, once its result
     header is in: the worker has finished it, so the next window's budget is read while no
     decode runs there, as in this process, and goes out while this window's frames still cross
-    the pipe. A budget under ``GPU_WINDOWS_MIN_FREE_BYTES`` is read again once both processes'
-    allocators have handed their caches back, as in this process."""
-
-    def empty_caches() -> None:
-        torch.cuda.empty_cache()
-        decoder.release_cache()
-
-    free = _decode_free_bytes(budget, canvas, empty_caches)
+    the pipe. A budget under ``GPU_WINDOWS_MIN_FREE`` is read again once the worker's allocator
+    has handed its cache back. This process keeps its own: its compose frames run beside the
+    decode and reuse those blocks, so they are not free for the worker (an 8 GB card ran this
+    process out of memory)."""
+    free = _decode_free_bytes(budget, canvas, decoder.release_cache)
     reply = decoder.send_window(latent, seed, free)
     reply.answered()
     return reply, free
@@ -298,6 +312,8 @@ def compose_span(
     finals: Sequence[LatentStore],
     references: Sequence[LatentStore],
     *,
+    decode_stream: torch.cuda.Stream | None,
+    frame_stream: torch.cuda.Stream | None,
     frame_h: int,
     batch_size: int,
     budget: DecodeBudget,
@@ -318,8 +334,6 @@ def compose_span(
     decodes = ThreadPoolExecutor(max_workers=1, thread_name_prefix="LtxDecode")
     receives = ThreadPoolExecutor(max_workers=1, thread_name_prefix="LtxDecodeReceive")
     latent_reads = ThreadPoolExecutor(max_workers=1, thread_name_prefix="LtxLatentRead")
-    cuda = device.type == "cuda"
-    decode_stream = torch.cuda.Stream(device) if cuda else None
     composers = [
         _SegmentComposer(
             p, decoder, store, restored, seed=segment.seed, feather=feather, budget=budget, device=device,
@@ -328,27 +342,30 @@ def compose_span(
         )
         for p, store, restored, segment in zip(plans, finals, references, span.segments)
     ]
+    active = None
     try:
-        with torch.cuda.stream(torch.cuda.Stream(device, priority=-1) if cuda else None):
+        with torch.cuda.stream(frame_stream):
             writer = span.open_writer()
             try:
                 with closing(BatchPrefetcher(span.frames(), device)) as frames:
                     for owner, batch, pts in segment_batches(iter(frames), span.segments, batch_size):
                         check_cancel(cancel)
-                        bar.update(len(batch))
+                        composer = None if owner is None else composers[owner]
+                        if active is not None and active is not composer:
+                            active.release_windows()
+                        active = composer
                         for frame, frame_pts in zip(batch, pts):
-                            if owner is None:
-                                writer.write(frame, frame_pts)
-                            else:
-                                writer.write(composers[owner].frame(frame), frame_pts)
+                            writer.write(frame if composer is None else composer.frame(frame), frame_pts)
+                        bar.update(len(batch))
                 writer.finish()
             finally:
                 writer.close()
     finally:
-        for composer in composers:
-            composer.release_windows()
+        if active is not None:
+            active.release_windows()
         # sends to the worker not yet out are cancelled; decodes here were, and the drops behind them must run
         decodes.shutdown(cancel_futures=isinstance(decoder, WorkerDecoder))
         # every window sent to the worker is read to its end: the replies behind it wait for that
         receives.shutdown()
-        latent_reads.shutdown(cancel_futures=True)
+        # The final BasicVSR++ window must also be freed on its reader thread.
+        latent_reads.shutdown()

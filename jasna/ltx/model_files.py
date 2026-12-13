@@ -17,19 +17,13 @@ from pathlib import Path
 from typing import get_args
 
 from jasna._frozen import is_frozen
+from jasna.downloads import DownloadableFile
 from jasna.session_config import LtxModelName, LtxVaeName
 
 LTX_MODELS: tuple[LtxModelName, ...] = get_args(LtxModelName)
 
 # The Hugging Face branch holding the files of LTX_DOWNLOADS; bump both together.
 LTX_MODEL_BRANCH = "0.13.0"
-
-
-@dataclass(frozen=True)
-class DownloadableFile:
-    name: str
-    size_bytes: int
-    sha256: str
 
 
 _TRANSFORMER_NAMES: dict[tuple[LtxModelName, bool], str] = {
@@ -51,6 +45,7 @@ _PREVIOUS_TRANSFORMER_NAMES: dict[tuple[LtxModelName, bool], str] = {
     ("distilled4", False): "ltx-restore-alpha1-distill4-int8.safetensors",
     ("distilled4", True): "ltx-restore-alpha1-distill4-nvfp4.safetensors",
 }
+MODELS_WITH_PREVIOUS_RELEASE: frozenset[LtxModelName] = frozenset(model for model, _fast in _PREVIOUS_TRANSFORMER_NAMES)
 _VAE_NAME = "vae.safetensors"
 
 
@@ -432,19 +427,6 @@ class LtxModelFiles:
         if missing:
             raise FileNotFoundError(f"LTX model files missing or outdated: {', '.join(missing)}")
         return cls(*paths)
-
-
-def model_installed(directory: Path, model: LtxModelName, *, fast: bool, previous: bool = False) -> bool:
-    """Whether this model's files are present, with current encrypted sizes; checks no license."""
-    return all(_current_model_file(path) for path in bundle_paths(directory, model, fast=fast, previous=previous))
-
-
-def bundle_present(directory: Path) -> bool:
-    """Whether any LTX model can run from ``directory``; checks no license."""
-    return any(
-        model_installed(directory, model, fast=fast, previous=previous)
-        for model in LTX_MODELS for fast in (False, True) for previous in (False, True)
-    )
 
 
 def missing_downloads(

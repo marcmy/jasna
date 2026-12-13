@@ -13,19 +13,24 @@ from pathlib import Path
 from typing import Literal
 
 import av
+from av.stream import Discard
 
 from jasna.accelerator import AcceleratorVendor
 from jasna.media.encoder_settings import CODEC_NAMES, GPU_MAX_SIDE
 from jasna.media.frame_rate import resolve_frame_rate_retarget
-from jasna.media.probe import VideoMetadata, resolve_video_start_pts, sampled_frames
+from jasna.media.probe import NATIVE_420_FORMATS, VideoMetadata, resolve_video_start_pts, sampled_frames
 from jasna.media.audio_utils import aac_reencode_args
 from jasna.media.container_utils import (
     CREATION_TIME,
     MOV_SUFFIXES,
+    OUTPUT_MUXERS,
+    EditLeadIn,
+    has_later_edit_lead_in,
     keyframe_seek_pts,
     log_stream_plan,
     output_creation_time,
     source_stream_plan,
+    video_start_delay,
 )
 from jasna.os_utils import find_executable, resolve_executable, subprocess_no_window_kwargs
 from jasna.segments import SegmentRange, normalize_segments
@@ -34,7 +39,6 @@ from jasna.settings_tag import with_source_comment
 log = logging.getLogger(__name__)
 
 SUPPORTED_SMART_CODECS = frozenset({"h264", "hevc", "av1"})
-SUPPORTED_SMART_OUTPUTS = frozenset({".mp4", ".mov", ".mkv"})
 _FIELD_ORDER_SAMPLE_FRAMES = 8
 H264_SMART_PROFILES = {
     "baseline": "baseline",
@@ -64,8 +68,27 @@ class KeyframeIndex:
     max_b_frames: int = 0
     uses_b_references: bool = False
     monotonic_dts: bool = False
-    """Every video packet has a dts no later than its pts and no earlier than the packet
-    before it, so once a packet's dts reaches a time no later packet shows anything earlier."""
+    """Every video packet after the first with a dts has a dts no later than its pts and no
+    earlier than the packet before it, so once a packet's dts reaches a time no later packet
+    shows anything earlier."""
+    random_access_pts: tuple[int, ...] = ()
+    """Every random-access keyframe, also those ``pts`` leaves out as cut points; they set
+    how often re-encoded parts get a keyframe."""
+    late_pts: tuple[tuple[int, tuple[int, ...]], ...] = ()
+    """(cut keyframe, pts of the frames decoded before it but stamped after it) for each cut
+    keyframe that has such frames: a source can stamp a keyframe too early (#951). Those frames
+    belong to the part before the keyframe."""
+
+    def late_pts_before(self, keyframe_pts: int) -> tuple[int, ...]:
+        return dict(self.late_pts).get(keyframe_pts, ())
+
+    def decode_start_pts(self, keyframe_pts: int) -> int:
+        """Where decoding from ``keyframe_pts`` starts: at the keyframe before it when it has
+        late frames, so all of them come out before it and none can be taken for it."""
+        if not self.late_pts_before(keyframe_pts):
+            return keyframe_pts
+        position = bisect.bisect_left(self.random_access_pts, keyframe_pts)
+        return self.random_access_pts[position - 1] if position else self.start_pts
 
     def seconds_for_pts(self, pts: int) -> float:
         return float((int(pts) - self.start_pts) * self.time_base)
@@ -165,7 +188,7 @@ def validate_smart_render(
             f"({input_codec}); selected {output_codec}"
         )
     suffix = Path(output_path).suffix.lower()
-    if suffix not in SUPPORTED_SMART_OUTPUTS:
+    if suffix not in OUTPUT_MUXERS:
         raise SmartRenderCompatibilityError(
             f"Smart rendering supports MP4, MOV, and MKV output, not {suffix or 'an extensionless file'}"
         )
@@ -181,8 +204,7 @@ def validate_smart_render(
         raise SmartRenderCompatibilityError("Smart rendering requires ffmpeg")
 
     pixel_format = metadata.pixel_format.lower()
-    supported_formats = {"", "yuv420p", "yuvj420p", "nv12", "yuv420p10le", "p010le"}
-    if pixel_format not in supported_formats:
+    if pixel_format not in NATIVE_420_FORMATS:
         raise SmartRenderCompatibilityError(
             f"Smart rendering requires 4:2:0 input; pixel format {pixel_format!r} is unsupported"
         )
@@ -247,7 +269,7 @@ def _analyze_packet_reordering(packet_pts: tuple[int, ...] | list[int]) -> tuple
 def _source_gop_size(index: KeyframeIndex, mean_fps: float) -> int | None:
     intervals = tuple(
         current - previous
-        for previous, current in zip(index.pts, index.pts[1:])
+        for previous, current in zip(index.random_access_pts, index.random_access_pts[1:])
         if current > previous
     )
     if not intervals:
@@ -318,6 +340,9 @@ def resolve_smart_encoder_settings(
     *,
     vendor: AcceleratorVendor,
 ) -> dict[str, object]:
+    """The encoder settings that make cut-out parts match the source stream. For a source
+    ``validate_smart_render`` accepted and ``must_reencode_whole_video`` does not send to a
+    full re-encode."""
     resolved = dict(settings)
     source_gop_size = _source_gop_size(index, metadata.mean_fps)
     if source_gop_size is not None:
@@ -327,22 +352,7 @@ def resolve_smart_encoder_settings(
         return resolved
 
     profile = str(metadata.profile or "").strip().lower()
-    if profile not in H264_SMART_PROFILES:
-        raise SmartRenderCompatibilityError(
-            f"Smart rendering cannot match H.264 profile {metadata.profile!r}"
-        )
-    try:
-        h264_settings = _H264_SETTINGS_BY_VENDOR[vendor](profile, index)
-    except KeyError as exc:
-        raise SmartRenderCompatibilityError(
-            f"Smart rendering is not supported on {vendor.value} encoders"
-        ) from exc
-    if index.max_b_frames > H264_SMART_MAX_B_FRAMES[vendor]:
-        raise SmartRenderCompatibilityError(
-            f"{vendor.value} H.264 smart rendering supports at most {H264_SMART_MAX_B_FRAMES[vendor]} "
-            f"consecutive B-frames; source uses {index.max_b_frames}"
-        )
-    resolved.update(h264_settings)
+    resolved.update(_H264_SETTINGS_BY_VENDOR[vendor](profile, index))
     return resolved
 
 
@@ -380,7 +390,15 @@ def probe_keyframes(path: str | Path, metadata: VideoMetadata) -> KeyframeIndex:
                 keyframe_positions.append(len(packet_pts) - 1)
         stream_duration = stream.duration
 
-    keyframes = sorted(set(_clean_cut_keyframes(packet_pts, keyframe_positions)))
+    # AV1 copies cut by time, so only H.264/HEVC parts can be cut in decode order.
+    cuts = (
+        [(pts, ()) for pts in _clean_cut_keyframes(packet_pts, keyframe_positions)]
+        if codec == "av1"
+        else _decode_order_cut_keyframes(packet_pts, keyframe_positions)
+    )
+    keyframes = sorted({pts for pts, _ in cuts})
+    late_pts = tuple((pts, late) for pts, late in cuts if late)
+    random_access_pts = sorted({packet_pts[position] for position in keyframe_positions})
     if not keyframes:
         raise SmartRenderCompatibilityError("No random-access video keyframes were found")
     if stream_duration is not None:
@@ -402,6 +420,8 @@ def probe_keyframes(path: str | Path, metadata: VideoMetadata) -> KeyframeIndex:
         max_b_frames=max_b_frames,
         uses_b_references=uses_b_references,
         monotonic_dts=monotonic_dts,
+        random_access_pts=tuple(random_access_pts),
+        late_pts=late_pts,
     )
 
 
@@ -418,8 +438,30 @@ def _clean_cut_keyframes(packet_pts: list[int], keyframe_positions: list[int]) -
     ]
 
 
+def _decode_order_cut_keyframes(
+    packet_pts: list[int], keyframe_positions: list[int]
+) -> list[tuple[int, tuple[int, ...]]]:
+    """(pts, late frames' pts) of the keyframes (at ``keyframe_positions`` in decode order) a cut
+    in decode order splits into the right parts: every packet decoded after shows at or after
+    it, every packet decoded before the previous keyframe shows before it. Packets of the GOP
+    just before may show at or after it (#951: the keyframe is stamped too early); these late
+    frames stay in the part before."""
+    shown_before = [-math.inf, *itertools.accumulate(packet_pts, max)]
+    shown_after = [*itertools.accumulate(reversed(packet_pts), min)][::-1] + [math.inf]
+    cuts = []
+    for previous, position in zip([0, *keyframe_positions], keyframe_positions):
+        keyframe = packet_pts[position]
+        if shown_before[previous] < keyframe <= shown_after[position + 1]:
+            cuts.append((keyframe, tuple(pts for pts in packet_pts[previous:position] if pts >= keyframe)))
+    return cuts
+
+
 def _dts_in_order(packet: av.Packet, previous_dts: int | None) -> bool:
-    if packet.dts is None or packet.pts is None or packet.dts > packet.pts:
+    # FFmpeg derives Matroska's dts from the pts once it knows the reorder delay, so only the
+    # packets before that may lack one.
+    if packet.dts is None:
+        return previous_dts is None
+    if packet.pts is None or packet.dts > packet.pts:
         return False
     return previous_dts is None or packet.dts >= previous_dts
 
@@ -651,19 +693,31 @@ def create_copy_fragment(
         out_stream = dst.add_stream_from_template(in_stream)
         length_size, length_prefixed = _nal_framing(in_stream, codec)
         src.seek(keyframe_seek_pts(src, in_stream, span.start_pts), stream=in_stream, backward=True)
+        # A part between cut keyframes runs from its keyframe's packet to the next one's in decode
+        # order: frames decoded before a keyframe but stamped after it stay in the part before (#951).
+        started = span.start_pts not in index.pts
+        ends_at_keyframe = span.end_pts in index.pts
         carried = b""
         first_pts = None
         for packet in src.demux(in_stream):
             if not packet.size:
                 continue
-            if index.monotonic_dts and packet.dts >= span.end_pts:
+            if index.monotonic_dts and packet.dts is not None and packet.dts >= span.end_pts:
+                break
+            if ends_at_keyframe and packet.is_keyframe and packet.pts == span.end_pts:
                 break
             data = bytes(packet)
             cut = _next_access_unit_offset(
                 data, codec=codec, length_size=length_size, length_prefixed=length_prefixed
             )
             access_unit, carried = carried + data[:cut], data[cut:]
-            if packet.pts is None or not (span.start_pts <= packet.pts < span.end_pts):
+            started = started or (packet.is_keyframe and packet.pts == span.start_pts)
+            if (
+                packet.pts is None
+                or not started
+                or packet.pts < span.start_pts
+                or (packet.pts >= span.end_pts and not ends_at_keyframe)
+            ):
                 continue
             if first_pts is None:
                 first_pts = packet.pts
@@ -693,13 +747,22 @@ def _repacked(packet: av.Packet, payload: bytes) -> av.Packet:
 _MPEGTS_NULL_PACKET = b"\x47\x1f\xff\x10" + b"\xff" * 184
 
 
+def fragment_format(codec: str) -> tuple[str, str]:
+    """The muxer and file suffix normalized smart-render fragments of ``codec`` are written in."""
+    return ("mpegts", ".ts") if codec in {"h264", "hevc"} else ("matroska", ".mkv")
+
+
 def normalize_fragment(source: Path, destination: Path, *, codec: str) -> None:
     bitstream_filter = {
         "h264": "h264_mp4toannexb,dump_extra=freq=keyframe",
         "hevc": "hevc_mp4toannexb,dump_extra=freq=keyframe",
         "av1": "av1_metadata=td=insert,dump_extra=freq=keyframe",
     }[codec]
-    muxer = "mpegts" if codec in {"h264", "hevc"} else "matroska"
+    muxer, _ = fragment_format(codec)
+    if muxer == "mpegts":
+        # MP4 shortens the track if a copied tail has more decode delay than the
+        # first part. Give each part at least two frames of lead, keeping every PTS.
+        bitstream_filter += ",setts=pts=PTS:dts='DTS-if(eq(N,0),st(0,max(0,2*DURATION-STARTPTS+STARTDTS)),ld(0))'"
     container_args = ["-muxdelay", "0"] if muxer == "mpegts" else ["-avoid_negative_ts", "make_zero"]
     _run_ffmpeg(
         [
@@ -727,18 +790,26 @@ def _quote_concat_path(path: Path) -> str:
 
 
 def concatenate_fragments(
-    fragments: list[tuple[Path, float]],
+    fragments: list[tuple[Path, Fraction | float]],
     *,
     manifest: Path,
     destination: Path,
     codec: str,
 ) -> None:
     lines = ["ffconcat version 1.0"]
+    # ffconcat stores durations in microseconds. Round absolute boundaries so the
+    # sub-microsecond remainder carries into the next part instead of accumulating.
+    elapsed = Fraction()
+    start_us = 0
     for path, duration in fragments:
+        elapsed += Fraction(duration)
+        end_us = round(elapsed * 1_000_000)
+        seconds, micros = divmod(end_us - start_us, 1_000_000)
         lines.append(f"file '{_quote_concat_path(path)}'")
-        lines.append(f"duration {_seconds(duration)}")
+        lines.append(f"duration {seconds}.{micros:06d}")
+        start_us = end_us
     manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    muxer = "mpegts" if codec in {"h264", "hevc"} else "matroska"
+    muxer, _ = fragment_format(codec)
     muxer_args = ["-muxdelay", "0"] if muxer == "mpegts" else []
     errors = _run_ffmpeg(
         [
@@ -759,13 +830,6 @@ def concatenate_fragments(
         raise RuntimeError(f"Failed to concatenate smart-render video fragments: {errors.strip()}")
 
 
-def _video_delay(container: av.container.InputContainer, video: av.VideoStream) -> float:
-    """Seconds from the start of ``container`` (its earliest stream) to the start of ``video``."""
-    if video.start_time is None or container.start_time is None:
-        return 0.0
-    return float(video.start_time * video.time_base - Fraction(container.start_time, av.time_base))
-
-
 def mux_final_output(
     video: Path,
     source: Path,
@@ -777,11 +841,30 @@ def mux_final_output(
     """Mux the assembled ``video`` with every stream, tag and chapter of ``source``; ``comment``
     replaces the source's comment tag, which it keeps inside (``settings_tag.with_source_comment``)."""
     temporary = destination.with_name(f".{destination.stem}.smart-render{destination.suffix}")
-    output_format = {
-        ".mkv": "matroska",
-        ".mov": "mov",
-        ".mp4": "mp4",
-    }[destination.suffix.lower()]
+    # MOV and MP4 each take audio codecs the other refuses (FLAC, Opus vs. QuickTime ones): keep the source's kind.
+    audio_suffix = ".mov" if source.suffix.lower() == ".mov" else ".mp4"
+    audio_without_lead_in = destination.with_name(f".{destination.stem}.smart-render-audio{audio_suffix}")
+    try:
+        args = _final_mux_args(
+            video, source, destination, codec=codec, comment=comment, audio_without_lead_in=audio_without_lead_in
+        )
+        args.append(str(temporary))
+        _run_ffmpeg(args, purpose=f"mux smart-render output {destination.name}")
+        os.replace(temporary, destination)
+    finally:
+        for leftover in (temporary, audio_without_lead_in):
+            try:
+                leftover.unlink(missing_ok=True)
+            except OSError:
+                log.warning("Could not remove temporary output %s", leftover)
+
+
+def _final_mux_args(
+    video: Path, source: Path, destination: Path, *, codec: str, comment: str, audio_without_lead_in: Path
+) -> list[str]:
+    """``mux_final_output``'s ffmpeg arguments up to the output file. Source audio whose copy
+    would carry a later edit's lead-in is first copied to ``audio_without_lead_in`` without it."""
+    output_format = OUTPUT_MUXERS[destination.suffix.lower()]
     with av.open(str(source), metadata_errors="replace") as container:
         comment = with_source_comment(comment, container.metadata)
         log.info("%s settings: %s", destination.name, comment)
@@ -789,10 +872,9 @@ def mux_final_output(
         # ffmpeg starts each input at its earliest stream: the assembled video at 0, the source's
         # audio where it began, so a video that began later needs that delay put back.
         args = [
-            "-itsoffset", _seconds(_video_delay(container, primary_video)),
+            "-itsoffset", _seconds(video_start_delay(container, primary_video)),
             "-i", str(video),
             "-i", str(source),
-            "-map", "0:v:0",
         ]
         plan = source_stream_plan(
             container,
@@ -802,8 +884,25 @@ def mux_final_output(
         )
         log_stream_plan(plan, destination.suffix)
         carried = [action for action in plan if action.kind != "skip"]
+        lead_in_audio = [
+            action.stream.index
+            for action in carried
+            if action.kind in ("copy", "copy_adts_to_asc")
+            and action.stream.type == "audio"
+            and has_later_edit_lead_in(action.stream)
+        ]
+        if lead_in_audio:
+            _copy_audio_without_later_edit_lead_in(source, lead_in_audio, audio_without_lead_in)
+            with av.open(str(audio_without_lead_in)) as copied:
+                # ffmpeg starts this input at its own first audio too: put back where it began in the source.
+                copied_audio_delay = Fraction(copied.start_time - container.start_time, av.time_base)
+            args += ["-itsoffset", _seconds(copied_audio_delay), "-i", str(audio_without_lead_in)]
+        args += ["-map", "0:v:0"]
         for action in carried:
-            args += ["-map", f"1:{action.stream.index}"]
+            if action.stream.index in lead_in_audio:
+                args += ["-map", f"2:{lead_in_audio.index(action.stream.index)}"]
+            else:
+                args += ["-map", f"1:{action.stream.index}"]
 
         creation_time = output_creation_time(datetime.now(timezone.utc))
         args += [
@@ -835,12 +934,26 @@ def mux_final_output(
     if destination.suffix.lower() in MOV_SUFFIXES:
         tag = {"h264": "avc3", "hevc": "hev1", "av1": "av01"}[codec]
         args += ["-tag:v:0", tag, "-movflags", "+faststart"]
-    args.append(str(temporary))
-    try:
-        _run_ffmpeg(args, purpose=f"mux smart-render output {destination.name}")
-        os.replace(temporary, destination)
-    finally:
-        try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            log.warning("Could not remove temporary output %s", temporary)
+    return args
+
+
+def _copy_audio_without_later_edit_lead_in(source: Path, stream_indices: list[int], destination: Path) -> None:
+    """Copy the audio streams at ``stream_indices`` of ``source`` into a MOV or MP4 (by the suffix of
+    ``destination``), leaving out every later edit's lead-in (``EditLeadIn``). The copy keeps each
+    stream's start, so the opening lead-in stays hidden behind it."""
+    with (
+        av.open(str(source), metadata_errors="replace") as src,
+        av.open(str(destination), "w") as dst,
+    ):
+        for stream in src.streams:
+            if stream.index not in stream_indices:
+                stream.discard = Discard.all  # the demuxer then reads only the audio's own bytes
+        copies = {index: dst.add_stream_from_template(src.streams[index], opaque=True) for index in stream_indices}
+        for index, copy in copies.items():
+            # The final mux takes each copied stream's disposition from this file.
+            copy.disposition = src.streams[index].disposition
+        lead_ins = {index: EditLeadIn() for index in stream_indices}
+        for packet in src.demux([src.streams[index] for index in stream_indices]):
+            if packet.size and not lead_ins[packet.stream.index].is_later(packet):
+                packet.stream = copies[packet.stream.index]
+                dst.mux(packet)

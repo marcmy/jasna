@@ -17,19 +17,21 @@ from dataclasses import dataclass
 import psutil
 import torch
 
+from jasna._frozen import is_frozen
+from jasna.gpu_memory import gpu_refused_allocation, log_memory_decision
 from jasna.media.cuda_kernel import host_register, host_unregister
+from jasna.memory_costs import PAGE_LOCK_MARGIN, page_lock_budget
 
 logger = logging.getLogger(__name__)
 
 _ALIGN = 256
-_PAGE_LOCK_MARGIN_BYTES = 2 << 30
 _NATIVE_RESIDENT_OUT_OF_MEMORY = "resident blocks on the GPU: CUDA error: out of memory"
 
 
 def gpu_refused_resident_blocks(error: BaseException) -> bool:
     """Whether a block store failed because the GPU did not give the VRAM its resident blocks were sized for: on
     Windows a later allocation can fail although the free VRAM and the allocation probe said it fits (#818)."""
-    return isinstance(error, torch.OutOfMemoryError) or _NATIVE_RESIDENT_OUT_OF_MEMORY in str(error)
+    return gpu_refused_allocation(error) or _NATIVE_RESIDENT_OUT_OF_MEMORY in str(error)
 
 
 @dataclass(frozen=True)
@@ -107,7 +109,10 @@ def _page_lock_budget() -> int:
     later CUDA call, unlocking included, fails out of memory), so stay well below that cap."""
     if sys.platform != "win32":
         return sys.maxsize
-    return max(0, psutil.virtual_memory().total // 2 - _PAGE_LOCK_MARGIN_BYTES)
+    ram = psutil.virtual_memory().total
+    budget = page_lock_budget(ram)
+    log_memory_decision("page-lock budget", budget, ram=ram, margin=PAGE_LOCK_MARGIN.bytes)
+    return budget
 
 
 def _pin_while_allowed(buffers: list[torch.Tensor]) -> list[torch.Tensor]:
@@ -187,6 +192,10 @@ class BlockStore:
     def from_reader(cls, reader, names: list[dict[str, str]], device: torch.device, *, resident: int) -> BlockStore:
         """Read in file order, so every encrypted chunk is decrypted once. Tensors of GPU-resident
         blocks pass through two pinned stages; one stage's copies run while the other is read."""
+        if is_frozen():
+            from jasna.protection.protected_tensors import verify_trial_reader
+
+            verify_trial_reader(reader)
         specs = reader.tensor_specs()
         layouts = [_layout({name: specs[source] for name, source in block.items()}) for block in names]
         store = cls(layouts, device, resident=resident)
@@ -327,7 +336,7 @@ class OpaqueBlockStore:
         if device.type != "cuda":
             raise ValueError("native opaque blocks require a CUDA device")
         index = device.index if device.index is not None else torch.cuda.current_device()
-        owner = reader.private_load(index, resident)
+        owner = reader.private_load(index, resident, _page_lock_budget())
         native = OpaqueInferenceStore(owner, head_dim=dims.dim // dims.heads,
                                       count=len(names), resident=resident)
         return cls(native, device, len(names), resident)
@@ -335,8 +344,8 @@ class OpaqueBlockStore:
     def activate(self, index: int) -> None:
         self._native.activate(index)
 
-    def begin_step(self, rows: int, windows: int, stg: bool) -> None:
-        self._native.begin_step(rows, windows, stg)
+    def begin_step(self, rows: list[int], stg: bool) -> None:
+        self._native.begin_step(rows, stg)
 
     def block_forward(self, x, cond, context, rope, *, stg_branch: bool = False):
         return self._native.block_forward(

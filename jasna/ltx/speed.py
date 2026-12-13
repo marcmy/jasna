@@ -10,7 +10,8 @@ window's latent frames, ``windows.window_work``). Compose decodes the next windo
 blends frames, so it takes the longer of its decodes and its blending, and blending is learned
 from the time its frame loop did not wait for a decode. Rates are warm: the first batch of a
 pass and the first window of each canvas and length (each length compiles its own graphs) are
-left out, and denoise leaves out each track's first step (a one-step model's tracks are timed
+left out (encode learns from them what loading a length's graph costs, ``learned_graph_loads``),
+and denoise leaves out each track's first step (a one-step model's tracks are timed
 whole). Every finished run replaces the rates it measured.
 The same pass timings make the summary logged at the end of every run (``run_summary``).
 """
@@ -18,7 +19,9 @@ The same pass timings make the summary logged at the end of every run (``run_sum
 from __future__ import annotations
 
 import json
+import sys
 from collections import defaultdict
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -35,8 +38,29 @@ def profile_path() -> Path:
     return model_weights_dir() / "ltx-speed-profile.json"
 
 
-def profile_key(gpu: str, transformer: str, decode_budget: str) -> str:
-    return f"{__version__} | {gpu} | {transformer} | decode {decode_budget}"
+SEGMENT_BUDGET = "segment"
+FREE_VRAM_BUDGET = "free VRAM"
+
+
+def profile_key(gpu: str, transformer: str, vaes: tuple[str, str], decode_budget: str) -> str:
+    """``vaes``: the (encoder, decoder) sizes (``model_files.resolved_vaes``), which set the encode and
+    compose rates; ``decode_budget``: ``SEGMENT_BUDGET`` or ``FREE_VRAM_BUDGET``."""
+    return f"{__version__} | {gpu} | {transformer} | vae {'/'.join(vaes)} | decode {decode_budget}"
+
+
+def model_profile_key(device, choice, decode_budget: str) -> str:
+    """The profile key of the LTX model ``choice`` names, on ``device``. ``choice`` is a job's
+    ``SessionConfig`` or the GUI's settings: both name the model, its precision and its VAEs alike."""
+    import torch
+
+    from jasna.ltx.model_files import resolved_vaes, transformer_name
+
+    return profile_key(
+        torch.cuda.get_device_name(device),
+        transformer_name(choice.ltx_model, fast=choice.ltx_fast, previous=choice.ltx_previous_models),
+        resolved_vaes(choice.ltx_model, choice.ltx_vae_encoder, choice.ltx_vae_decoder),
+        decode_budget,
+    )
 
 
 def load_rates(path: Path, key: str) -> dict[str, float]:
@@ -85,9 +109,8 @@ class PassTiming:
     ``units`` it counted (frames, or window-steps for denoise); ``warm_seconds`` and
     ``warm_frames`` after its first batch; ``waited_seconds`` (compose) how long its frame
     loop waited for a window decode; ``windows`` the ``(canvas, frames, seconds)`` of each
-    window in order (denoise: seconds per window of each track, ``add_track``);
-    ``steps`` (denoise) the ``(canvas, frames, seconds per window-step)`` of each window
-    group's step a track was timed on."""
+    window in order (denoise: seconds per window, ``add_tracks``);
+    ``steps`` (denoise) the ``(canvas, frames, seconds)`` of each window's timed steps."""
 
     seconds: float = 0.0
     units: int = 0
@@ -97,20 +120,32 @@ class PassTiming:
     windows: list[tuple[int, int, float]] = field(default_factory=list)
     steps: list[tuple[int, int, float]] = field(default_factory=list)
 
-    def add_track(self, canvas: int, frames: int, steps: int, group_step_ends: list[tuple[int, float]]) -> None:
-        """Time one track's denoise, whose windows run at ``frames``, from the ``(window-steps,
-        seconds since the track started)`` of each window group's step. A track of several steps leaves out its
-        first group step, which carries the track's setup; a one-step model has only its
-        first step, so its track is timed whole."""
+    def add_tracks(
+        self, canvas: int, frames: Sequence[int], steps: int, group_step_ends: list[tuple[int, float]]
+    ) -> None:
+        """Time the denoise of tracks that took each step together, whose windows run at
+        ``frames`` (in order), from the ``(windows, seconds since the start)`` of each window
+        group's step; a group step's seconds go to its windows by their ``window_work``. Several
+        steps leave out the first group step, which carries the setup; a one-step model has only
+        that one, so it is timed whole."""
         cold = 1 if steps > 1 else 0
-        group_step_starts = [0.0, *(end for _, end in group_step_ends)]
-        timed = list(zip(group_step_starts, group_step_ends))[cold:]
-        if not timed:
-            return
-        for start, (count, end) in timed:
-            self.steps.append((canvas, frames, (end - start) / count))
-        window_steps = sum(count for _, (count, _) in timed)
-        self.windows.append((canvas, frames, (group_step_ends[-1][1] - timed[0][0]) / window_steps * steps))
+        seconds = [0.0] * len(frames)
+        timed_steps = [0] * len(frames)
+        done, start = 0, 0.0
+        for number, (count, end) in enumerate(group_step_ends):
+            members = [(done + offset) % len(frames) for offset in range(count)]
+            done += count
+            if number >= cold:
+                work = sum(window_work(frames[index]) for index in members)
+                for index in members:
+                    share = (end - start) * window_work(frames[index]) / work
+                    self.steps.append((canvas, frames[index], share))
+                    seconds[index] += share
+                    timed_steps[index] += 1
+            start = end
+        for window_frames, window_seconds, count in zip(frames, seconds, timed_steps):
+            if count:
+                self.windows.append((canvas, window_frames, window_seconds / count * steps))
 
 
 Samples = dict[int, list[tuple[int, float]]]
@@ -126,7 +161,7 @@ def _by_canvas(samples: list[tuple[int, int, float]]) -> Samples:
 
 def warm_windows(stage: str, timing: PassTiming) -> Samples:
     """The windows of each canvas without the cold first window of each length: each length
-    compiles its own graphs (denoise times its windows per track instead, ``PassTiming.add_track``)."""
+    compiles its own graphs (denoise leaves out its first group step instead, ``PassTiming.add_tracks``)."""
     if stage == "denoise":
         return _by_canvas(timing.windows)
     seen = set()
@@ -136,6 +171,56 @@ def warm_windows(stage: str, timing: PassTiming) -> Samples:
             warm.append((canvas, frames, seconds))
         seen.add((canvas, frames))
     return _by_canvas(warm)
+
+
+ENCODER_GRAPH_SECONDS = 1.0 if sys.platform == "win32" else 0.5
+"""What loading one compiled encoder graph costs a job until this PC has timed one: each window
+length is a graph of its own, and loading it from the compile cache keeps the encoder from
+encoding that long (RTX 5090 with a fast CPU: 0.9-1.4 s on Windows, about 0.5 s on Linux; a slow
+CPU takes several times longer)."""
+
+
+def _graph_rate(canvas: int, frames: int) -> str:
+    return f"encode/graph{canvas}x{frames}"
+
+
+def encoder_graph_seconds(rates: dict[str, float]) -> float:
+    """What a job pays at least for every window length its compiled encoder runs at: the
+    shortest graph load timed on this PC (``learned_graph_loads``), ``ENCODER_GRAPH_SECONDS``
+    until one is."""
+    loads = [seconds for name, seconds in rates.items() if name.startswith("encode/graph") and seconds > 0]
+    return min(loads, default=ENCODER_GRAPH_SECONDS)
+
+
+def compiles_a_graph(rates: dict[str, float], graphs: Iterable[tuple[int, int]]) -> bool:
+    """Whether an encode pass that runs the ``(canvas, frames)`` ``graphs`` meets a window length
+    for the first time on this PC: its graph compiles then, which can take minutes."""
+    return any(_graph_rate(canvas, frames) not in rates for canvas, frames in graphs)
+
+
+def learned_graph_loads(timing: PassTiming, rates: dict[str, float], known: dict[str, float]) -> dict[str, float]:
+    """Per window length, what loading its encoder graph cost this encode pass: its first window
+    beyond its warm encode (``rates``). A length ``known`` has not met compiles its graph instead
+    (many times a load), so it is only noted (0) and timed the next time; the pass's first window
+    carries the encoder's own start, and a graph still loaded from the last video costs next to
+    nothing: neither says what a load costs, so both are left out."""
+    loads: dict[str, float] = {}
+    seen = set()
+    for position, (canvas, frames, seconds) in enumerate(timing.windows):
+        if (canvas, frames) in seen:
+            continue
+        seen.add((canvas, frames))
+        name = _graph_rate(canvas, frames)
+        if name not in known:
+            loads[name] = 0.0
+            continue
+        warm = rates.get(f"encode/window{canvas}")
+        if position == 0 or warm is None:
+            continue
+        load = seconds - warm * window_work(frames)
+        if load >= ENCODER_GRAPH_SECONDS / 2:
+            loads[name] = load
+    return loads
 
 
 def full_window_seconds(samples: list[tuple[int, float]]) -> float:
@@ -169,19 +254,19 @@ UNPROFILED_SECONDS_PER_VIDEO_SECOND = 5.0
 
 
 def segment_estimate_seconds(
-    path: Path, gpu: str, transformer: str, *, frames: int, fps: float, megapixels: float, window_hop: int
+    path: Path, key: str, *, frames: int, fps: float, megapixels: float, window_hop: int
 ) -> float:
     """About how long a segment render of ``frames`` takes, for one mosaic at the 512 canvas:
-    from this GPU's learned rates when the profile has them, else 30 s plus 5x the range
+    from the learned rates of the profile ``key`` (``model_profile_key`` with ``SEGMENT_BUDGET``) when it has them, else 30 s plus 5x the range
     (an RTX 5090 run)."""
     from jasna.ltx.camera import PLAN_CANVAS, WINDOW_FRAMES
-    from jasna.ltx.windows import track_window_frames, window_starts
+    from jasna.ltx.windows import window_frames, window_starts
 
     starts = window_starts(frames, window_hop)
-    window_frames = sum(min(WINDOW_FRAMES, frames - start) for start in starts)
-    crop_megapixels = window_frames * min(PLAN_CANVAS * PLAN_CANVAS / 1e6, megapixels)
-    work = Work(frames, megapixels, {512: len(starts) * window_work(track_window_frames(frames))}, crop_megapixels)
-    estimates = pass_estimates(load_rates(path, profile_key(gpu, transformer, "segment")), work)
+    real_frames = [min(WINDOW_FRAMES, frames - start) for start in starts]
+    crop_megapixels = sum(real_frames) * min(PLAN_CANVAS * PLAN_CANVAS / 1e6, megapixels)
+    work = Work(frames, megapixels, {512: sum(window_work(window_frames(real)) for real in real_frames)}, crop_megapixels)
+    estimates = pass_estimates(load_rates(path, key), work)
     if estimates is None:
         return UNPROFILED_FIXED_SECONDS + UNPROFILED_SECONDS_PER_VIDEO_SECOND * frames / fps
     return sum(fixed + per_unit for fixed, per_unit in estimates.values())
@@ -200,6 +285,8 @@ def learned_rates(timings: dict[str, PassTiming], work: Work, known: dict[str, f
         for name, count in work.frame_units(stage, timing.warm_frames).items():
             if count:
                 rates[name] = frame_seconds / count
+    if "encode" in timings:
+        rates.update(learned_graph_loads(timings["encode"], {**known, **rates}, known))
     for stage, timing in timings.items():
         merged = {**known, **rates}
         units = work.units(stage)

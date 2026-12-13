@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import tkinter
+from collections.abc import Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
@@ -18,20 +19,23 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import av
+import numpy as np
 import torch
 from av.video.reformatter import Colorspace as AvColorspace, ColorRange as AvColorRange
 
 from jasna.blend_buffer import BlendBuffer
 from jasna.frame_queue import FrameQueue
+from jasna.gpu_memory import MIB, GpuReading, MemoryRecord, Value
 from jasna.media.probe import VideoMetadata
 from jasna.media.yuv_to_rgb import YuvToRgbConverter
+from jasna.mosaic.detections import Detections
 from jasna.pipeline import Pipeline
 from jasna.pipeline_debug_logging import PipelineDebugMemoryLogger
 from jasna.pipeline_items import PrimaryRestoreResult, SecondaryRestoreResult
 from jasna.pipeline_threads import PassContext
 from jasna.os_utils import resolve_executable
 from jasna.session_config import SessionConfig
-from jasna.session_factory import RestorationSession
+from jasna.session_factory import RestorationSession, build_pipeline, build_restoration_session
 
 
 def double_onnx(path: Path, shape: list) -> Path:
@@ -68,6 +72,7 @@ def session_config(**overrides) -> SessionConfig:
         max_detection_gap=2,
         min_detection_duration=2,
         scene_detection=True,
+        auto_segments=False,
         restoration_model_name="basicvsrpp",
         restoration_model_path=Path("restore.pth"),
         ltx_large_canvas=True,
@@ -98,6 +103,7 @@ def session_config(**overrides) -> SessionConfig:
         codec="hevc",
         encoder_vendor="nvidia",
         encoder_settings={"cq": 25},
+        split_encode=False,
         lut_path=None,
         retarget_high_fps="off",
         frame_generation="none",
@@ -170,6 +176,23 @@ def yuv_to_rgb(converter: YuvToRgbConverter, y: torch.Tensor, uv: torch.Tensor) 
     return out
 
 
+def scripted_detections(script: list[bool]):
+    """A detector for 8x8 single-frame batches that finds one mosaic in each frame whose ``script`` entry is True."""
+    frames_iter = iter(script)
+
+    def detect(_: torch.Tensor, *, target_hw: tuple[int, int]) -> Detections:
+        if next(frames_iter):
+            boxes = np.array([[2.0, 2.0, 6.0, 6.0]], dtype=np.float32)
+            mask = torch.zeros((1, 8, 8), dtype=torch.bool)
+            mask[0, 0, 0] = True
+        else:
+            boxes = np.zeros((0, 4), dtype=np.float32)
+            mask = torch.zeros((0, 8, 8), dtype=torch.bool)
+        return Detections(boxes_xyxy=[boxes], masks=[mask])
+
+    return detect
+
+
 def pass_context(**overrides) -> PassContext:
     """The shared state of one CPU restoration pass over ``video_metadata()``, with unbounded queues."""
     values = dict(
@@ -181,6 +204,7 @@ def pass_context(**overrides) -> PassContext:
         batch_size=2,
         metadata=video_metadata(),
         seek_ts=None,
+        cut=None,
         frame_stride=1,
         blend_buffer=BlendBuffer(vr_projector=None),
         crop_buffers={},
@@ -256,9 +280,10 @@ def cli_args(tmp_path: Path, *extra: str, missing: tuple[str, ...] = ()) -> list
 
 
 @contextmanager
-def cli_environment(pipeline=None):
-    """Passing system checks (a working GPU encoder too), no GPU context, no engine builds, stdout kept
-    for pytest with ``--output -``, and a mocked ``Pipeline`` class, which it yields. The root log level
+def cli_environment(pipeline=None, *, gpu_encoder_failure: str | None = None):
+    """Passing system checks (a working GPU encoder too, unless ``gpu_encoder_failure`` says why it
+    does not), no GPU context, no engine builds, stdout kept for pytest with ``--output -``, and a
+    mocked ``Pipeline`` class, which it yields. The root log level
     ``main`` sets is restored, so later tests still capture warnings. CUDA starts first, so the
     ``CUDA_VISIBLE_DEVICES`` that ``--device`` sets cannot hide this process's GPUs."""
     pipeline_cls = MagicMock(return_value=MagicMock() if pipeline is None else pipeline)
@@ -271,7 +296,7 @@ def cli_environment(pipeline=None):
         patch("jasna.main.check_required_executables"),
         patch("jasna.main.check_windows_nvidia_sysmem_fallback_policy", return_value=(True, "OK")),
         patch("jasna.main.video_stdout"),
-        patch("jasna.media.video_encoder.gpu_encoder_failure", return_value=None),
+        patch("jasna.media.video_encoder.gpu_encoder_failure", return_value=gpu_encoder_failure),
         patch("jasna.accelerator.device_context", side_effect=lambda _device: nullcontext()),
         patch("jasna.engine_compiler.ensure_engines_compiled", return_value=MagicMock(use_basicvsrpp_tensorrt=False)),
         patch("jasna.pipeline.Pipeline", pipeline_cls),
@@ -283,13 +308,29 @@ def cli_environment(pipeline=None):
             logging.getLogger().setLevel(root_level)
 
 
-def run_cli(argv: list[str], *, pipeline=None) -> MagicMock:
+def run_cli(argv: list[str], *, pipeline=None, gpu_encoder_failure: str | None = None) -> MagicMock:
     """Run ``jasna`` with ``argv`` in ``cli_environment``; returns the mocked ``Pipeline`` class."""
     from jasna.main import main
 
-    with cli_environment(pipeline) as pipeline_cls, patch.object(sys, "argv", ["jasna", *argv]):
+    with (
+        cli_environment(pipeline, gpu_encoder_failure=gpu_encoder_failure) as pipeline_cls,
+        patch.object(sys, "argv", ["jasna", *argv]),
+    ):
         main()
     return pipeline_cls
+
+
+def cli_video_job(argv: list[str], *, gpu_encoder_failure: str | None = None):
+    """The ``SessionConfig`` and the segment job (None without ``--segments``) the CLI plans for the
+    video job of ``argv`` after its usage checks, on a PC whose GPU encoder works unless
+    ``gpu_encoder_failure`` says why it does not; nothing is loaded or run."""
+    from jasna import main
+    from jasna.cli_parser import build_parser
+
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    with patch("jasna.media.video_encoder.gpu_encoder_failure", return_value=gpu_encoder_failure):
+        return main._plan_video_job(parser, args, main._validate_args(parser, args))
 
 
 @contextmanager
@@ -307,7 +348,6 @@ def cli_image_models():
 
 
 def write_test_image(path: Path) -> Path:
-    import numpy as np
 
     from jasna.media.image_io import write_image_rgb_chw
 
@@ -336,6 +376,7 @@ def gui_processor(**callbacks):
         "on_log": lambda _level, _message: None,
         "on_complete": lambda _queue_finished: None,
         "on_resume_conflict": no_resume_conflict,
+        "on_segments_found": lambda _job, _segments: None,
         **callbacks,
     })
 
@@ -351,8 +392,10 @@ class FakeJobPipeline:
     """A job's pipeline for GUI processor tests: ``run()`` calls its builder's ``restore(pipeline)``
     and, like the real pipeline, counts as completed unless it was cancelled."""
 
-    def __init__(self, builder: "FakeJobPipelines", input_path: Path, output_path: Path):
+    def __init__(self, builder: "FakeJobPipelines", input_path: Path, output_path: Path, segment_job, keeps_ltx_worker):
         self.input_path, self.output_path = input_path, output_path
+        self.segment_job = segment_job
+        self.keeps_ltx_worker = keeps_ltx_worker
         self.cancel_requested = self.completed = False
         self._builder = builder
 
@@ -371,8 +414,10 @@ class FakeJobPipelines:
         self.restore = lambda pipeline: None
         self.built: list[FakeJobPipeline] = []
 
-    def build(self, _config, _session, input_path, output_path, _segment_job, *, progress_callback) -> FakeJobPipeline:
-        self.built.append(FakeJobPipeline(self, input_path, output_path))
+    def build(
+        self, _config, _session, input_path, output_path, segment_job, *, progress_callback, keeps_ltx_worker, streaming
+    ) -> FakeJobPipeline:
+        self.built.append(FakeJobPipeline(self, input_path, output_path, segment_job, keeps_ltx_worker))
         return self.built[-1]
 
 
@@ -427,6 +472,7 @@ def make_pipeline(
             secondary_restorer=None,
             secondary_num_workers=1,
             secondary_prefers_cpu_input=False,
+            basicvsrpp_tensorrt=False,
         )
     return Pipeline(
         config=session_config(**config_overrides),
@@ -488,6 +534,84 @@ def write_double_adts_aac_source(tmp_path: Path) -> Path:
                 packet.stream = video_out
                 dst.mux(packet)
     return source
+
+
+def _mov_box(kind: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I4s", 8 + len(payload), kind) + payload
+
+
+def _mov_child_boxes(data: bytes, start: int, end: int) -> list[tuple[bytes, int, int]]:
+    """(type, offset, size) of every box from ``start`` to ``end``."""
+    boxes = []
+    while start < end:
+        size, kind = struct.unpack_from(">I4s", data, start)
+        boxes.append((kind, start, size))
+        start += size
+    return boxes
+
+
+def write_split_audio_edits_source(
+    path: Path, *, audio_codec: str = "aac", audio_streams: int = 1, edits: int = 4, audio_delay_ms: int = 0
+) -> Path:
+    """Two-second H.264 (a keyframe every 0.5 s) MOV or MP4 with ``audio_streams`` AAC or FLAC
+    (44.1 kHz) tracks whose edit lists split each into ``edits`` back-to-back edits, after an empty edit of
+    ``audio_delay_ms`` when the audio starts late; the last track is the default one, in Japanese.
+    FFmpeg reads up to a second of audio before
+    every edit but the first to prime the decoder, marks it discard and stamps it back over the
+    edit before (#982)."""
+    tones = []
+    for stream in range(audio_streams):
+        tones += [
+            "-itsoffset", f"{audio_delay_ms / 1000}",
+            "-f", "lavfi", "-i", f"sine=frequency={440 * (stream + 1)}:sample_rate=44100:duration=2",
+        ]
+    subprocess.run(
+        [
+            resolve_executable("ffmpeg"), "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=12:duration=2",
+            *tones,
+            *(arg for stream in range(audio_streams + 1) for arg in ("-map", str(stream))),
+            "-disposition:a", "0", f"-disposition:a:{audio_streams - 1}", "default",
+            f"-metadata:s:a:{audio_streams - 1}", "language=jpn",
+            "-c:v", "libx264", "-g", "6", "-keyint_min", "6", "-sc_threshold", "0",
+            "-c:a", audio_codec,
+            # Without noise substitution the decoder has no random state, so decoding the same
+            # packets gives the same samples however often FFmpeg re-reads a lead-in.
+            *(["-aac_pns", "0"] if audio_codec == "aac" else []),
+            str(path),
+        ],
+        check=True,
+    )
+    encoder_delay = {"aac": 1024, "flac": 0}[audio_codec]
+    edit_ms = 2000 // edits
+    # Each edit: its length in the movie's 1/1000 s, then where it starts in the audio samples.
+    empty_edits = [(audio_delay_ms, -1)] if audio_delay_ms else []
+    edit_list = empty_edits + [(edit_ms, encoder_delay + edit * edit_ms * 441 // 10) for edit in range(edits)]
+    elst = struct.pack(">II", 0, len(edit_list)) + b"".join(
+        struct.pack(">Iihh", duration, media_time, 1, 0) for duration, media_time in edit_list
+    )
+    data = path.read_bytes()
+    # FFmpeg writes the moov box last, so no chunk offset moves.
+    last_box, moov, moov_size = _mov_child_boxes(data, 0, len(data))[-1]
+    assert last_box == b"moov"
+    moov_payload = b""
+    for kind, start, size in _mov_child_boxes(data, moov + 8, moov + moov_size):
+        box = data[start:start + size]
+        is_audio_trak = kind == b"trak" and b"soun" in box
+        if is_audio_trak:
+            box = _mov_box(b"trak", b"".join(
+                _mov_box(b"edts", _mov_box(b"elst", elst)) if child == b"edts" else data[at:at + child_size]
+                for child, at, child_size in _mov_child_boxes(data, start + 8, start + size)
+            ))
+        moov_payload += box
+    path.write_bytes(data[:moov] + _mov_box(b"moov", moov_payload))
+    return path
+
+
+def decoded_audio(path: Path, stream: int = 0) -> np.ndarray:
+    """Audio stream ``stream`` of ``path`` as FFmpeg plays it: channels x samples."""
+    with av.open(str(path)) as container:
+        return np.concatenate([frame.to_ndarray() for frame in container.decode(audio=stream)], axis=1)
 
 
 def write_two_block_wma_source(tmp_path: Path) -> Path:
@@ -593,6 +717,41 @@ def write_variable_frame_rate_source(path: Path) -> Path:
         check=True,
     )
     return path
+
+
+def write_stacked_timestamp_source(tmp_path: Path) -> Path:
+    """Four-second 30 fps H.264 MP4 (120 frames) whose frames all last 1/30 s in the container,
+    with every 30th frame stamped almost onto the frame before it, so a hole of one frame
+    follows it, as some stream downloads are."""
+    plain = tmp_path / "plain_30fps.mp4"
+    subprocess.run(
+        [
+            resolve_executable("ffmpeg"), "-y", "-loglevel", "error",
+            # 384 px wide: the narrowest frame hevc_amf encodes.
+            "-f", "lavfi", "-i", "testsrc2=size=384x256:rate=30:duration=4",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "0", "-g", "30", str(plain),
+        ],
+        check=True,
+    )
+    source = tmp_path / "stacked_timestamps.mp4"
+    with av.open(str(plain)) as src, av.open(str(source), "w") as dst:
+        video_out = dst.add_stream_from_template(src.streams.video[0])
+        packets = [packet for packet in src.demux() if packet.size]
+        for index, packet in enumerate(packets):
+            frame = packet.duration
+            packet.dts = index * frame
+            packet.pts = index * frame + (frame // 32 if index and index % 30 == 0 else frame)
+            packet.stream = video_out
+            dst.mux(packet)
+    return source
+
+
+def video_frame_times(path: Path) -> list[Fraction]:
+    """When each video frame of ``path`` shows, in seconds after its first frame."""
+    with av.open(str(path)) as container:
+        stream = container.streams.video[0]
+        pts = sorted(packet.pts for packet in container.demux(stream) if packet.pts is not None)
+        return [(value - pts[0]) * stream.time_base for value in pts]
 
 
 def write_hrd_timing_sei_source(path: Path) -> Path:
@@ -720,6 +879,28 @@ def write_deeper_reorder_after_sps_change_h264_source(path: Path) -> Path:
     return path
 
 
+def write_picture_size_change_h264_source(path: Path) -> Path:
+    """H.264 MP4 of 15 frames at 352x288 and then 15 at 176x144, as in recordings joined from parts."""
+    ffmpeg = resolve_executable("ffmpeg")
+    joined = path.with_name(f"{path.stem}-joined.h264")
+    with joined.open("wb") as out:
+        for size in ("352x288", "176x144"):
+            out.write(subprocess.run(
+                [
+                    ffmpeg, "-loglevel", "error",
+                    "-f", "lavfi", "-i", f"testsrc2=size={size}:rate=30:duration=0.5",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-f", "h264", "-",
+                ],
+                capture_output=True, check=True,
+            ).stdout)
+    subprocess.run(
+        [ffmpeg, "-y", "-loglevel", "error", "-r", "30", "-i", str(joined), "-c", "copy", str(path)],
+        check=True,
+    )
+    joined.unlink()
+    return path
+
+
 def ltx_models(root, directory: Path, *, installed: bool, on_change=lambda: None):
     """A real ``LtxModels`` over ``directory``; ``installed`` puts every model file there."""
     from jasna.gui.ltx_models import LtxModels
@@ -775,6 +956,28 @@ def write_dated_source(path: Path) -> Path:
     return path
 
 
+def write_late_video_source(
+    tmp_path: Path, codec: str = "h264", encoder: str = "libx264", options: Sequence[str] = ()
+) -> Path:
+    """MKV whose video starts 0.25 s after its audio, as MKV keeps an audio priming delay."""
+    source = tmp_path / f"late-video-{codec}.mkv"
+    subprocess.run(
+        [
+            resolve_executable("ffmpeg"), "-y", "-loglevel", "error",
+            "-itsoffset", "0.25",
+            "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=12:duration=3",
+            "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000:duration=3",
+            "-c:v", encoder,
+            "-pix_fmt", "yuv420p",
+            *options,
+            "-c:a", "libopus",
+            str(source),
+        ],
+        check=True,
+    )
+    return source
+
+
 def write_unknown_codec_audio_source(path: Path) -> Path:
     """H.264 + AAC + PCM MKV whose PCM track names a codec FFmpeg does not know, so the
     track opens as audio without a codec context."""
@@ -807,6 +1010,27 @@ def write_transport_stream_with_empty_end(path: Path) -> Path:
     with path.open("ab") as stream:
         stream.write(bytes(17_000_000))
     return path
+
+
+def run_sharpen_only_job(source: Path, output: Path) -> Pipeline:
+    """Run a job that only sharpens ``source`` into ``output``: every frame is decoded and
+    encoded, no model loads."""
+    config = session_config(
+        restoration_model_name="none",
+        restoration_model_path=None,
+        detection_model_path=source.parent / "missing.onnx",
+        sharpen_strength=0.5,
+        deinterlace="off",
+        encoder_settings={},
+        disable_progress=True,
+    )
+    session = build_restoration_session(config, log_callback=None)
+    try:
+        pipeline = build_pipeline(config, session, source, output)
+        pipeline.run()
+    finally:
+        session.close()
+    return pipeline
 
 
 def write_cut_short_source(path: Path, *, kept_frame_data: float) -> Path:
@@ -850,6 +1074,75 @@ def offload_bundle_targets(path: Path) -> set[str]:
     return targets
 
 
+def install_ltx_worker(monkeypatch, client, cancelled=RuntimeError) -> None:
+    """``client`` stands in for the protected ``WorkerClient`` a ``ModelRuntime`` starts."""
+    from jasna import license_api
+
+    monkeypatch.setattr(license_api, "require_protection", lambda: None)
+    monkeypatch.setitem(
+        sys.modules, "jasna.protection.ltx_worker", SimpleNamespace(WorkerClient=client, WorkerCancelled=cancelled)
+    )
+
+
+class FakeLtxWorker:
+    """Stands in for the protected LTX worker a ``ModelRuntime`` talks to: it answers every
+    request and counts the jobs it ended; ``died`` is a worker that exited on its own."""
+
+    def __init__(self, config=None, cancel=None) -> None:
+        self.cancel = cancel
+        self.requests: list[str] = []
+        self.jobs_ended = 0
+        self.stopped = False
+        self.died = False
+
+    def request(self, op, params, tensors, advance=None):
+        self.requests.append(op)
+        return ({"steps": 8, "resident": 40, "count": 48} if op == "load_transformer" else {}), []
+
+    def end_job(self) -> None:
+        self.jobs_ended += 1
+
+    def running(self) -> bool:
+        return not self.stopped and not self.died
+
+    def close(self) -> None:
+        self.stopped = True
+
+
+class FakeSavingLtxWorker:
+    """Stands in for a release LTX worker's model passes: its denoised windows leave it as uint8 windows that carry
+    its ``mark``, and it reads and decodes only windows with that mark, so a worker with another mark reads none of
+    them. Records every request and the window count of every denoise."""
+
+    def __init__(self, mark: int) -> None:
+        self.mark = mark
+        self.requests: list[str] = []
+        self.denoised: list[int] = []
+
+    def opens(self, window: torch.Tensor) -> bool:
+        return window.dtype == torch.uint8 and int(window[0]) == self.mark
+
+    def request(self, op, params, tensors, advance=None):
+        from jasna.ltx.camera import WINDOW_FRAMES
+
+        self.requests.append(op)
+        if op == "load_transformer":
+            return {"steps": 8, "resident": 40, "count": 48}, []
+        if op == "encode":
+            return {}, [torch.zeros(1)]
+        if op == "denoise_chain":
+            advance(8 * len(tensors))
+            self.denoised.append(len(tensors))
+            return {}, [torch.tensor([self.mark], dtype=torch.uint8) for _ in tensors]
+        if op == "saved_windows":
+            return {"readable": [self.opens(window) for window in tensors]}, []
+        if op == "decode":
+            if not self.opens(tensors[0]):
+                raise RuntimeError("LTX received an invalid inference request.")
+            return {}, [torch.zeros(WINDOW_FRAMES, 3, 2, 2, dtype=torch.uint8)]
+        return {}, []
+
+
 class AnsweredReply:
     """A worker reply that is already in, as ``ModelRuntime.send`` returns it."""
 
@@ -866,6 +1159,36 @@ class AnsweredReply:
 def answered_at_once(request):
     """``ModelRuntime.send`` for a fake ``request(runtime, op, params, tensors)``: its reply is in at once."""
     return lambda runtime, op, params, tensors: AnsweredReply(request(runtime, op, params, tensors)[1])
+
+
+def gpu_reading(free: int) -> GpuReading:
+    """A reading of a GPU with ``free`` bytes free, as Linux reads one: the driver's figure alone."""
+    return GpuReading(total=free, view=free)
+
+
+def driver_error(code: int, message: str) -> torch.AcceleratorError:
+    """A GPU driver error as PyTorch raises it: an ``AcceleratorError`` carrying the driver's ``error_code``."""
+    error = torch.AcceleratorError(f"CUDA error: {message}")
+    error.error_code = code
+    return error
+
+
+def driver_refused_allocation() -> torch.AcceleratorError:
+    """The error a refused GPU allocation raises with PyTorch's allocator cache off (#847), where the
+    caching allocator's ``OutOfMemoryError`` never comes."""
+    return driver_error(2, "out of memory")
+
+
+def illegal_memory_access() -> torch.AcceleratorError:
+    """A GPU fault that is not a refused allocation."""
+    return driver_error(700, "an illegal memory access was encountered")
+
+
+GPU_REFUSALS = {
+    "allocator": lambda: torch.OutOfMemoryError("CUDA out of memory"),
+    "driver": driver_refused_allocation,
+}
+"""Each way a GPU refuses an allocation, by who reports it."""
 
 
 def weight_stub(dtype, device: str = "cuda:0") -> SimpleNamespace:
@@ -963,6 +1286,91 @@ class FakeFrameGeneration:
         self.closed = True
 
 
+LTX_TEST_VAES = ("half", "half")
+
+
+def ltx_test_mosaic():
+    """The one mosaic ``ltx_model_fakes`` finds on a marked frame."""
+
+    from jasna.ltx.tracks import Region
+
+    return Region(
+        box=(10.0, 10.0, 40.0, 40.0), polygon=np.array([[10, 10], [40, 10], [40, 40], [10, 40]], dtype=np.int32)
+    )
+
+
+class BrightnessDetector:
+    """A scanning detector that scores each frame by its first pixel (0.0 black to 1.0 white) and
+    masks it with that score; records the size of every batch it is given."""
+
+    def __init__(self):
+        self.batch_sizes: list[int] = []
+        self.masks_created = 0
+
+    def scan_scores_masks(self, frames, *, mask_hw):
+        self.batch_sizes.append(frames.shape[0])
+        scores = frames[:, 0, 0, 0].float() / 255
+        if mask_hw is None:
+            return scores, None
+        self.masks_created += len(scores)
+        return scores, scores.view(-1, 1, 1).expand(-1, *mask_hw)
+
+    def close(self) -> None:
+        pass
+
+
+def write_scene_source(path: Path, scenes: Sequence[tuple[str, float]], *, fps: int = 10) -> Path:
+    """H.264 MP4 of solid-colour scenes, each ``(ffmpeg colour, seconds)``, with a keyframe every
+    second and no B-frames."""
+    inputs = [
+        arg for colour, seconds in scenes
+        for arg in ("-f", "lavfi", "-i", f"color=c={colour}:size=160x96:rate={fps}:duration={seconds}")
+    ]
+    subprocess.run(
+        [
+            resolve_executable("ffmpeg"), "-y", "-loglevel", "error", *inputs,
+            "-filter_complex", f"concat=n={len(scenes)}:v=1:a=0",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-profile:v", "high", "-bf", "0",
+            "-g", str(fps), "-keyint_min", str(fps), "-sc_threshold", "0", str(path),
+        ],
+        check=True,
+    )
+    return path
+
+
+class MarkedFrameDetector:
+    """A detector for test frames that carry their own marks: it hands each batch on as its
+    detections (``ltx_model_fakes`` reads the mosaic mark) and records the frame numbers."""
+
+    def __init__(self):
+        self.batches: list[list[int]] = []
+
+    def __call__(self, batch, target_hw):
+        self.batches.append([int(frame[1, 0, 0]) for frame in batch])
+        return batch
+
+
+class FakeLtxTransformer:
+    """The LTX transformer without weights: records the seeds of every denoised batch."""
+
+    seeds: list[list[int]] = []
+
+    def __init__(self, path, device, free_vram):
+        from jasna.ltx.blocks import OpaqueBlockStore
+
+        self.conditions = [None] * 8
+        self.blocks = OpaqueBlockStore(None, torch.device("cpu"), count=48, resident=40)
+
+    def denoise_chain(self, references, seeds, window_hop, advance, chain_starts=(0,)):
+        FakeLtxTransformer.seeds.append(list(seeds))
+        for _ in self.conditions:
+            advance(len(references))
+        return [torch.zeros(1) for _ in references]
+
+    def close(self):
+        pass
+
+
 class NullProgressBar:
     """Stands in for a stage bar of the LTX ``Progress``: counts the frames or steps done, times nothing."""
 
@@ -981,10 +1389,19 @@ class NullProgressBar:
     def waiting(self):
         return nullcontext()
 
+    def full_window_seconds(self, canvas):
+        return 0.0
+
+    def encoder_graph_seconds(self):
+        return 1.0
+
+    def runs_graphs(self, graphs):
+        pass
+
     def windows_done(self, canvas, work):
         pass
 
-    def track(self, canvas, frames, steps):
+    def tracks(self, canvas, frames, steps):
         return self.update
 
     def __enter__(self):
@@ -1111,3 +1528,27 @@ def label_texts(widget) -> list[str]:
 def pick(menu, value: str) -> None:
     """Choose ``value`` in a ``ValueOptionMenu`` the way a click in its dropdown does: shown, then passed to its command."""
     menu._dropdown_callback(menu._value_to_label[value])
+
+
+_MEMORY_LINE = re.compile(r"memory (?P<kind>decision|check|plan) (?P<name>[^:]+): (?P<inputs>.*?) -> (?P<outcome>.*)$")
+
+
+def _memory_value(text: str) -> Value:
+    if re.fullmatch(r"-?\d+MiB", text):
+        return int(text.removesuffix("MiB")) * MIB
+    return {"yes": True, "no": False}.get(text, text)
+
+
+def parsed_memory_record(line: str) -> MemoryRecord:
+    """The record a ``memory decision``, ``check`` or ``plan`` log line was formatted from (sizes in whole
+    MiB); the line may carry a prefix, as the LTX worker's lines do in this process's log."""
+    match = _MEMORY_LINE.search(line)
+    inputs = tuple((key, _memory_value(value)) for key, value in (item.split("=", 1) for item in match["inputs"].split()))
+    return MemoryRecord(match["kind"], match["name"], inputs, _memory_value(match["outcome"]))
+
+
+def logged_memory_records(caplog, name: str) -> list[MemoryRecord]:
+    """Every memory record called ``name`` that ``caplog`` captured, at any level."""
+    records = [parsed_memory_record(entry.getMessage()) for entry in caplog.records
+               if _MEMORY_LINE.search(entry.getMessage())]
+    return [record for record in records if record.name == name]

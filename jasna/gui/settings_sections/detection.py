@@ -5,7 +5,7 @@ from typing import get_args
 import customtkinter as ctk
 
 from jasna.gui.icons import CompactSwitch
-from jasna.gui.locales import t
+from jasna.locales import t
 from jasna.gui.settings_sections.widgets import (
     SLIDER_WIDTH,
     Row,
@@ -75,7 +75,7 @@ class DetectionSection:
             Row(vr_row, row_gap, "advanced"),
             Row(gap_row, row_gap, "expert"),
             Row(mindur_row, row_gap, "expert"),
-            Row(scene_row, row_gap, "expert", "standard"),
+            Row(scene_row, row_gap, "expert"),
         ]
 
     def _filter_slider_row(self, inner, key: str):

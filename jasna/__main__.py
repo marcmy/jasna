@@ -11,6 +11,9 @@ from jasna._frozen import is_frozen
 if __name__ == "__main__":
     os.environ.setdefault("OMP_WAIT_POLICY", "passive")
     os.environ.setdefault("CUDA_MODULE_LOADING", "LAZY")
+    from jasna.os_utils import keep_full_speed_without_focus
+
+    keep_full_speed_without_focus()
 
 def _wants_player(argv: list[str]) -> bool:
     return argv[1:2] == ["--player"]
@@ -33,10 +36,24 @@ if __name__ == "__main__" and not set(sys.argv[1:2]) & set(_HELPER_LAUNCHES):
 
     limit_cuda_at_launch(sys.argv, cli=_wants_cli(sys.argv))
 
+def _restores_with_ltx(argv: list[str]) -> bool:
+    """A CLI job whose arguments choose LTX: its worker starts with the app (``initialize_runtime``)."""
+    if not _wants_cli(argv) or set(argv[1:2]) & set(_HELPER_LAUNCHES) or {"-h", "--help"} & set(argv):
+        return False
+    from jasna.cli_parser import CLI_RESTORATION_MODELS
+
+    for position, argument in enumerate(argv):
+        if argument == "--restoration-model-name" and position + 1 < len(argv):
+            return CLI_RESTORATION_MODELS.get(argv[position + 1], ("none",))[0] == "ltx"
+        if argument.startswith("--restoration-model-name="):
+            return CLI_RESTORATION_MODELS.get(argument.partition("=")[2], ("none",))[0] == "ltx"
+    return False
+
+
 if __name__ == "__main__" and sys.platform in ("linux", "win32") and is_frozen():
     from jasna.protection import initialize_runtime
     try:
-        initialize_runtime()
+        initialize_runtime(prelaunch_ltx_worker=_restores_with_ltx(sys.argv))
         startup_timing.mark_startup_checked()
     except Exception as error:
         if sys.argv[1:2] == ["--ltx-worker"]:
