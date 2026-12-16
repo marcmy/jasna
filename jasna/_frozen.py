@@ -49,15 +49,17 @@ def patch_frozen_torch() -> None:
             _import_bundled_triton()
 
     import torch.jit
-    _interface = torch.jit.interface
+    # Newer torch builds no longer expose the TorchScript interface decorator.
+    # Preserve the missing-source workaround on versions that still provide it.
+    _interface = getattr(torch.jit, "interface", None)
+    if _interface is not None:
+        def interface(obj):
+            try:
+                return _interface(obj)
+            except OSError:
+                return obj
 
-    def interface(obj):
-        try:
-            return _interface(obj)
-        except OSError:
-            return obj
-
-    torch.jit.interface = interface
+        torch.jit.interface = interface
 
     if is_frozen():
         match_bundled_distribution_names_like_pip()
