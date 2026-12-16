@@ -4,8 +4,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
-    # Security updates only: this fork follows upstream for routine version bumps.
-    open-pull-requests-limit: 0
+    # Allow routine updates outside the manually managed GPU stack.
+    open-pull-requests-limit: 5
     # The GPU stack is pinned to exact CUDA/ROCm builds that must move together
     # (torch-tensorrt needs a matching torch and TensorRT, torchvision a matching torch).
     # Dependabot rewrites these pins without their +cu/+rocm build tags, which breaks installs,
