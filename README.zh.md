@@ -25,6 +25,8 @@ LTX 和静态图片修复功能供支持者使用。
 - NVIDIA：你的 GPU 在 NVIDIA 的 [GPU 表格](https://developer.nvidia.com/cuda/gpus)
   中需要计算能力 7.5 或更高。A100、H100、B200 等数据中心 GPU 无法使用。
 - AMD：见下表。支持 UNet 4x 二次修复。
+- CPU：需要支持 AES 指令（AES-NI）。近十年的 CPU 基本都支持。在虚拟机中，请把 CPU 类型
+  设为 `host`。
 - 磁盘格式：Windows 用 NTFS；Linux 用 ext4、Btrfs、XFS 或 ZFS。不支持网络磁盘。请使用
   固态硬盘（SSD）；在机械硬盘（HDD）上 Jasna 启动和加载模型都很慢。
 - LTX 支持 NVIDIA GTX 16 系列（非常慢）、RTX、DGX Spark 和 AMD Radeon RX 7000/9000。
@@ -64,7 +66,8 @@ LTX 和静态图片修复功能供支持者使用。
 
 ## Jasna 能做什么
 
-- [手动选择修复区间](docs/zh/segments.md)，或自动查找有马赛克的场景。
+- [手动选择修复区间](docs/zh/segments.md)，或[自动查找有马赛克的场景](docs/zh/segments.md#只修复有马赛克的场景)。
+  长时间没有马赛克的片段可以直接复制，保留原始画质。
 - [将视频加入队列](docs/zh/gui.md#队列)，为每个视频选择预设。
 - 处理较长的 LTX 任务时，可以[暂停后继续](docs/zh/models.md#暂停与继续)。
 - [放大、锐化或调色](docs/zh/advanced_processing.md)，也可以跳过马赛克修复。
