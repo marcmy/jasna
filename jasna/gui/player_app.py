@@ -31,7 +31,7 @@ def run_player(video: Path | None) -> None:
     from jasna.gui import scaling
     from jasna.gui.branding import install_window_icon
     from jasna.gui.font_backend import font_backend_error, font_backend_problem, inspect_font_backend
-    from jasna.gui.locales import get_locale, t
+    from jasna.locales import get_locale, t
     from jasna.gui.models import PresetManager
     from jasna.gui.theme import apply_ui_fonts
     from jasna.gui.video_player import _PLAYER_MIN_SIZE, VideoPlayerDialog
