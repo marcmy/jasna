@@ -1,0 +1,44 @@
+version: 2
+updates:
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    # Allow routine updates outside the manually managed GPU stack.
+    open-pull-requests-limit: 5
+    # The GPU stack is pinned to exact CUDA/ROCm builds that must move together
+    # (torch-tensorrt needs a matching torch and TensorRT, torchvision a matching torch).
+    # Dependabot rewrites these pins without their +cu/+rocm build tags, which breaks installs,
+    # so they are updated by hand. Their alerts still show under Security.
+    ignore:
+      - dependency-name: "torch"
+      - dependency-name: "torchvision"
+      - dependency-name: "torch-tensorrt"
+      - dependency-name: "tensorrt"
+      - dependency-name: "triton-windows"
+      - dependency-name: "python_vali"
+      # PyAV must match the FFmpeg libraries linked by the VALI fork wheel.
+      - dependency-name: "av"
+      # These pins are required by the AMD ROCm configuration. Review manually.
+      - dependency-name: "transformers"
+      - dependency-name: "numpy"
+      # The same kernel version is pinned in CI and both GPU extras.
+      - dependency-name: "comfy-kitchen"
+      # 8.4.216 breaks CPU-only YOLO exports; keep the current upper bound.
+      - dependency-name: "ultralytics"
+        versions: [">= 8.4.216"]
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "daily"
+      time: "12:00"
+      timezone: "America/New_York"
+    open-pull-requests-limit: 100
+    cooldown:
+      default-days: 7
+    groups:
+      codeql-actions:
+        patterns:
+          - "github/codeql-action"
+          - "github/codeql-action/*"
