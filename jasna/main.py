@@ -376,6 +376,7 @@ def _run_streaming(args: argparse.Namespace, jobs: "_VideoJobs", input_video: Pa
         segment_duration=float(args.stream_segment_duration),
         host=str(args.stream_host),
         port=int(args.stream_port),
+        stream_root=Path(args.stream_root) if args.stream_root else (input_video.resolve().parent if input_video else None),
     )
     print(f"HLS stream: {hls_server.start()}")
     print(f"Browser:    {hls_server.page_url}")
@@ -957,6 +958,11 @@ def _main() -> None:
     escape_unencodable_output(sys.stdout, sys.stderr)
     parser = build_parser()
     args = parser.parse_args()
+    if args.player is not None:
+        from jasna.gui.player_app import run_player
+
+        run_player(Path(args.player) if args.player else None)
+        return
     _send_video_to_stdout(parser, args)
     if _run_command_without_a_job(parser, args):
         return

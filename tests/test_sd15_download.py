@@ -101,11 +101,15 @@ def test_only_the_chinese_ui_downloads_from_the_mirror(tmp_path: Path, user_conf
     assert mock_snapshot.call_args.kwargs.get("endpoint") == endpoint
 
 
-def test_the_chinese_ui_falls_back_to_hugging_face_when_the_mirror_fails(tmp_path: Path, user_config_dir):
+@pytest.mark.parametrize("failure_type", ["connection", "http"])
+def test_the_chinese_ui_falls_back_to_hugging_face_when_the_mirror_fails(tmp_path: Path, user_config_dir, failure_type):
+    from huggingface_hub.errors import HTTPError
+
     from jasna.user_settings import update_settings
 
     update_settings(language="zh")
-    with patch("huggingface_hub.snapshot_download", side_effect=[ConnectionError("mirror down"), None]) as mock_snapshot:
+    error_type = ConnectionError if failure_type == "connection" else HTTPError
+    with patch("huggingface_hub.snapshot_download", side_effect=[error_type("mirror down"), None]) as mock_snapshot:
         dl.download_sd15_bundle(tmp_path)
 
     assert [call.kwargs.get("endpoint") for call in mock_snapshot.call_args_list] == [HF_MIRROR_ENDPOINT, None]

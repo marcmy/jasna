@@ -1292,4 +1292,3 @@ def test_fp32_math_computes_fp16_products_in_fp32_and_keeps_fp16_results(op):
 
     assert result.dtype == torch.float16
     assert torch.equal(result, op(x.float(), w.float()).half())
-
