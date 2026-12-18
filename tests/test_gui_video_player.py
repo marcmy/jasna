@@ -27,6 +27,21 @@ from jasna.gui.video_player import VideoPlayerDialog, format_player_time
 from jasna.gui.video_presenter import TkVideoPresenter
 
 
+def test_standalone_player_resolves_startup_imports(monkeypatch) -> None:
+    from jasna import bootstrap
+    from jasna.gui.player_app import run_player
+
+    class StartupImportsResolved(Exception):
+        pass
+
+    def stop_before_gui():
+        raise StartupImportsResolved
+
+    monkeypatch.setattr(bootstrap, "configure_process", stop_before_gui)
+    with pytest.raises(StartupImportsResolved):
+        run_player(None)
+
+
 def test_format_player_time_handles_minutes_and_hours() -> None:
     assert format_player_time(65) == "1:05"
     assert format_player_time(3661) == "1:01:01"
