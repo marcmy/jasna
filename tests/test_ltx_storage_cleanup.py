@@ -1,3 +1,11 @@
+# SPDX-FileCopyrightText: Kruk2 and contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+import logging
+import sys
+from unittest.mock import MagicMock
+
+import psutil
 import torch
 import pytest
 from safetensors.torch import save_file
@@ -277,6 +285,25 @@ def test_windows_streams_blocks_that_fit_in_the_remaining_commit(tmp_path, monke
     }
 
 
+@pytest.mark.parametrize(("ram_available", "warnings"), [(0, 1), (1 << 40, 0)], ids=("little_ram_free", "ram_free"))
+def test_streamed_blocks_larger_than_the_free_ram_warn_that_the_load_will_page(
+    tmp_path, monkeypatch, caplog, ram_available, warnings
+):
+    """Windows commits streamed blocks against the page file: with 189 MiB of RAM free a load took five minutes."""
+    path = _small_transformer_file(tmp_path / "small-transformer.safetensors")
+    monkeypatch.setattr(sampler, "is_frozen", lambda: True)
+    monkeypatch.setattr(sampler.T, "NUM_BLOCKS", 4)
+    _without_compiling(monkeypatch)
+    _native_store_refusing_more_resident_blocks_than(monkeypatch, 1, _native_resident_out_of_memory)
+    monkeypatch.setattr(sampler, "stream_budget", lambda ram, platform: stream_budget(ram, "win32"))
+    monkeypatch.setattr(sampler, "committable_bytes", lambda: 1 << 30)
+    memory = psutil.virtual_memory()._replace(available=ram_available)
+    monkeypatch.setattr(sampler.psutil, "virtual_memory", lambda: memory)
+    with caplog.at_level(logging.WARNING, logger=sampler.__name__):
+        sampler.LtxTransformer(sampler.TransformerSource(path), torch.device("cpu"), _twenty_gib_free).close()
+    assert sum("of RAM is free" in record.getMessage() for record in caplog.records) == warnings
+
+
 @pytest.mark.parametrize(("sizes", "host_bytes", "fewest"), [
     ([4, 4, 4, 4], 100, 0),
     ([4, 4, 4, 4], 8, 2),
@@ -497,6 +524,16 @@ def test_block_retry_checks_commit_again(monkeypatch):
     monkeypatch.setattr(BlockStore, "from_reader", allocate)
     with pytest.raises(sampler.NotEnoughRamError, match="more free RAM"):
         sampler._load_blocks(None, [], torch.device("cpu"), [512 * MIB] * 2, lambda: 2)
+
+
+def test_windows_counts_the_gpu_blocks_against_its_commit(monkeypatch):
+    """#1038: 26 of 48 blocks went to the GPU, the 22 for RAM fit the commit left, the 48 together did not."""
+    monkeypatch.setattr(sampler, "sys", MagicMock(wraps=sys, platform="win32"))
+    monkeypatch.setattr(sampler, "committable_bytes", lambda: 11290 * MIB)
+    monkeypatch.setattr(sampler, "_opaque_blocks", lambda reader: False)
+    monkeypatch.setattr(BlockStore, "from_reader", lambda *args, resident: pytest.fail("the load ran out of commit"))
+    with pytest.raises(sampler.NotEnoughRamError, match="1.0 GB more free RAM"):
+        sampler._load_blocks(None, [], torch.device("cpu"), [256 * MIB] * 48, lambda: 26)
 
 
 def test_recovery_keeps_each_window_separate_even_with_apparently_free_vram(tmp_path, monkeypatch):

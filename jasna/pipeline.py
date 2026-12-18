@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Kruk2 and contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
 from __future__ import annotations
 
 import logging
@@ -529,6 +532,7 @@ class Pipeline:
             work_dir=self.config.working_dir or self.output_video.parent,
             resume_dir=resume_dir,
             progress_callback=self.progress_callback,
+            decode_grant=self._memory_plan(metadata).grants["decode budget"].size,
         )
         self._log_memory_at_end()
 

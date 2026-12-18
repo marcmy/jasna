@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Kruk2 and contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
 from __future__ import annotations
 
 import logging
@@ -827,6 +830,24 @@ def test_worker_budget_leaves_the_parents_compose_cache_to_the_parent(monkeypatc
     reply, budget = compose_pass._send_window_decode(decoder, torch.zeros(1, 128, 16, 16, 16), 1, 512, gpu.free_bytes)
     reply.tensors()
     assert (budget, gpu.cache["parent"]) == (9 * gib, gib)
+
+
+@pytest.mark.parametrize("reading, decoded_with", [(0, 1), (5 << 30, 5 << 30)])
+def test_worker_decode_on_a_full_card_still_gets_a_budget(monkeypatch, allocator, memory_records, reading,
+                                                          decoded_with):
+    """A full card reads 0 free (#997): the worker still decodes the window, in its smallest tiles,
+    and the logged decision keeps the reading."""
+    gpu = _TwoProcessGpu()
+    gpu.outside = reading
+    monkeypatch.setattr(torch.cuda, "empty_cache", gpu.empty_cache)
+    monkeypatch.setattr(inference, "decode_latent", gpu.decode)
+    backend = _backend()
+    backend.decoder = object()
+    decoder = inference.WorkerDecoder(_WorkerOnGpu(gpu, backend))
+    reply, _ = compose_pass._send_window_decode(decoder, torch.zeros(1, 128, 16, 16, 16), 1, 512, gpu.free_bytes)
+    reply.tensors()
+    assert gpu.decoded_with == [decoded_with]
+    assert [record.outcome for record in memory_records("decode budget")] == [reading]
 
 
 @requires_gpu

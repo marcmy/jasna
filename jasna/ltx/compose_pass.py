@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Kruk2 and contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """The compose pass: windows decoded ahead on a thread of their own while each frame composites the
 decoded windows covering it and goes to the span's writer. A BasicVSR++ track's windows are read
 back restored from the references and blended the same way."""
@@ -23,7 +26,7 @@ from jasna.ltx.plan import TrackPlan
 from jasna.ltx.windows import Window, crossfade_weights
 from jasna.ltx.progress import StageBar
 from jasna.ltx.resume_files import LatentStore
-from jasna.ltx.spans import LtxSpan, check_cancel, segment_batches
+from jasna.ltx.spans import LtxSpan, check_cancel, segment_slices
 from jasna.ltx.super_res import LtxSuperRes, enlarged_windows, upscaled_crop
 from jasna.ltx.vram_budget import DecodeBudget, FixedDecodeBudget, FreeVramBudget
 from jasna.memory_costs import GPU_WINDOWS_MIN_FREE
@@ -58,10 +61,10 @@ def _decode_free_bytes(budget: DecodeBudget, canvas: int, empty_caches: Callable
 
 
 def _granted(budget: DecodeBudget, canvas: int) -> tuple[int, dict[str, int]]:
-    """``budget`` for a ``canvas`` window, with the figures of the reading a free-VRAM budget took."""
+    """``budget`` for a ``canvas`` window, with the figures of the reading a free-VRAM budget took and its plan grant."""
     if isinstance(budget, FreeVramBudget):
         granted, reading = budget.granted(canvas)
-        return granted, reading.figures()
+        return granted, {**reading.figures(), "plan": budget.grant}
     return budget(canvas), {}
 
 
@@ -249,9 +252,15 @@ class _SegmentComposer:
     def _drop_window(self, index: int) -> None:
         del self._decoded[index]
 
+    @property
+    def done(self) -> bool:
+        """Every window has covered its last frame: the segment's frames left need none."""
+        return self._upcoming is None and all(window.stop <= self._frame_idx for window in self._covering)
+
     def release_windows(self) -> None:
         """Drop every window still held, on the thread that made them, once the windows queued there are
         done; decodes in this process that have not started never run."""
+        self._covering.clear()
         if not isinstance(self._decoder, WorkerDecoder):
             for decoding in self._decoding.values():
                 decoding.cancel()
@@ -315,7 +324,6 @@ def compose_span(
     decode_stream: torch.cuda.Stream | None,
     frame_stream: torch.cuda.Stream | None,
     frame_h: int,
-    batch_size: int,
     budget: DecodeBudget,
     device: torch.device,
     bar: StageBar,
@@ -348,10 +356,11 @@ def compose_span(
             writer = span.open_writer()
             try:
                 with closing(BatchPrefetcher(span.frames(), device)) as frames:
-                    for owner, batch, pts in segment_batches(iter(frames), span.segments, batch_size):
+                    for owner, batch, pts in segment_slices(iter(frames), span.segments):
                         check_cancel(cancel)
                         composer = None if owner is None else composers[owner]
-                        if active is not None and active is not composer:
+                        # frames come in decode order, which can leave a segment and come back to it
+                        if active is not None and active is not composer and active.done:
                             active.release_windows()
                         active = composer
                         for frame, frame_pts in zip(batch, pts):
@@ -361,8 +370,8 @@ def compose_span(
             finally:
                 writer.close()
     finally:
-        if active is not None:
-            active.release_windows()
+        for composer in composers:
+            composer.release_windows()
         # sends to the worker not yet out are cancelled; decodes here were, and the drops behind them must run
         decodes.shutdown(cancel_futures=isinstance(decoder, WorkerDecoder))
         # every window sent to the worker is read to its end: the replies behind it wait for that

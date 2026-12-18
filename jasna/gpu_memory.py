@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Kruk2 and contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """GPU and system memory as Jasna's memory decisions see it: one reading of a GPU's memory, and every
 decision's log line in one format.
 
@@ -33,7 +36,7 @@ import torch
 
 from jasna import windows_gpu_memory
 from jasna.accelerator import is_amd_device, is_nvidia_device, linux_arm64
-from jasna.memory_costs import MIB
+from jasna.memory_costs import MIB, OFFLOADER_HEADROOM
 from jasna.os_utils import committable_bytes
 
 logger = logging.getLogger(__name__)
@@ -143,6 +146,12 @@ def read_gpu_memory_beside(device: torch.device, hidden: int) -> GpuReading:
     return _spark_memory(device, total) or GpuReading(
         total, view, budget_left=_windows_budget_left(device), hidden=hidden
     )
+
+
+def gpu_runs_low(reading: GpuReading) -> bool:
+    """Whether the whole card has less than ``OFFLOADER_HEADROOM`` free in ``reading``: from there a pass moves
+    what it keeps on the GPU for later to RAM."""
+    return reading.usable < OFFLOADER_HEADROOM.bytes
 
 
 def device_free_bytes(device: torch.device) -> int:

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Kruk2 and contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
 import itertools
 import logging
 import math
@@ -22,6 +25,7 @@ from jasna.accelerator import (
     stream_context,
     vendor_for_device,
 )
+from jasna.gpu_memory import gpu_refused_allocation, log_memory_decision
 from jasna.media.container_utils import demux_video, idle_decoder_threads, keyframe_seek_pts
 from jasna.media.deinterlace import Deinterlacer
 from jasna.media.probe import NATIVE_420_FORMATS, FieldOrder, VideoMetadata, resolve_video_start_pts
@@ -110,6 +114,16 @@ def _create_blocking_cuda_stream(device: torch.device) -> tuple[int, torch.cuda.
     torch.cuda.set_device(device)
     handle = create_stream()
     return handle, torch.cuda.ExternalStream(handle, device=device)
+
+
+def _destroy_decode_stream(raw_stream: int, error_in_flight: bool) -> None:
+    # A lost CUDA context fails the teardown too; that failure must not hide the error that lost it.
+    try:
+        destroy_stream(raw_stream)
+    except RuntimeError:
+        if not error_in_flight:
+            raise
+        log.warning("Could not destroy the decode stream while handling another error", exc_info=True)
 
 
 def _empty_batch(frames: int, height: int, width: int, device: torch.device, writer) -> torch.Tensor:
@@ -312,17 +326,29 @@ def _rgb_batches(
     stream,
     new_batch,
 ) -> Iterator[tuple[torch.Tensor, list[int]]]:
-    """``planes`` converted into RGB batches on ``stream``, each synced before it leaves."""
+    """``planes`` converted into RGB batches on ``stream``, each synced before it leaves. A batch
+    is allocated only once its first frame is there: at the end of a video no frame is left for it."""
     height, width = converter.height, converter.width
     while True:
-        batch = new_batch(batch_size, height, width, device, stream)
+        with stream_context(stream):
+            first = next(planes, None)
+        if first is None:
+            return
+        while True:
+            try:
+                batch = new_batch(batch_size, height, width, device, stream)
+                break
+            except RuntimeError as error:
+                if batch_size <= 1 or not gpu_refused_allocation(error):
+                    raise
+                refused = batch_size
+                batch_size //= 2
+                log_memory_decision("RGB batch", str(batch_size), refused=str(refused))
         pts: list[int] = []
         with stream_context(stream):
-            for y, uv, frame_pts in itertools.islice(planes, batch_size):
+            for y, uv, frame_pts in itertools.chain((first,), itertools.islice(planes, batch_size - 1)):
                 converter.convert_into(y, uv.view(height // 2, width // 2, 2), batch[len(pts)])
                 pts.append(frame_pts)
-        if not pts:
-            return
         stream.synchronize()
         yield batch[: len(pts)], pts
 
@@ -467,7 +493,7 @@ class _ValiFrameSource:
             self._pkt_data = vali.PacketData()
             self._first_pts = self._decode_next(None)
         except BaseException:
-            self.close()
+            self.close(error_in_flight=True)
             raise
 
     def _decode_next(self, seek_ctx) -> int | None:
@@ -553,13 +579,13 @@ class _ValiFrameSource:
             seek_ctx = None
             yield frame_pts
 
-    def close(self) -> None:
+    def close(self, error_in_flight: bool) -> None:
         self.decoder = None
         self.surface = None
         if self._raw_stream is None:
             return
         raw_stream, self._raw_stream = self._raw_stream, None
-        destroy_stream(raw_stream)
+        _destroy_decode_stream(raw_stream, error_in_flight)
 
 
 class _PyAvFrameSource:
@@ -720,12 +746,7 @@ class _PyAvFrameSource:
         self._decoder_ctx = None
         if self._raw_stream is None:
             return
-        try:
-            destroy_stream(self._raw_stream)
-        except RuntimeError:
-            if not error_in_flight:
-                raise
-            log.warning("Could not destroy the decode stream while handling another error", exc_info=True)
+        _destroy_decode_stream(self._raw_stream, error_in_flight)
 
     def _decode_packet(self, packet, consecutive_errors: int) -> tuple[list, int]:
         try:
@@ -1010,9 +1031,7 @@ class VideoReader:
     def __exit__(self, exc_type, exc_value, traceback):
         if isinstance(self._source, _PyAvFrameSource):
             self._close_prefetcher()
-            self._source.close(error_in_flight=exc_type is not None)
-        else:
-            self._source.close()
+        self._source.close(error_in_flight=exc_type is not None)
 
     def _close_prefetcher(self) -> None:
         if self._prefetcher is not None:

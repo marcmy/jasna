@@ -37,6 +37,7 @@ with BasicVSR++ is free. LTX and still images are for supporters.
 - LTX runs on NVIDIA GTX 16-series (very slow), RTX, DGX Spark and AMD Radeon
   RX 7000/9000. AMD integrated GPUs are untested. You need at least 6 GB of
   VRAM and 16 GB of RAM. On Linux, use kernel 5.8 or newer.
+  LTX on WSL2 with NVIDIA GPUs is experimental.
   See [What LTX needs](docs/en/models.md#what-ltx-needs).
 
 | AMD GPU | Jasna | LTX |
@@ -66,16 +67,18 @@ Already using Jasna? See [how to update](docs/en/gui.md#updates).
 
 - **BasicVSR++** is free and fast. Start here.
 - **LTX** adds more detail and takes longer. Supporters can use it for all mosaics or just the larger ones.
+  Start with [**v2 Standard**](docs/en/models.md#ltx-options).
 - **Trial mode** lets you check LTX speed for free. It skips restoration.
 
 [Compare models and processing times](docs/en/models.md#how-long-it-takes) · [Check LTX requirements](docs/en/models.md#what-ltx-needs)
 
 ## What Jasna can do
 
-- [Choose scenes to restore](docs/en/segments.md) or [let Jasna find them automatically](docs/en/segments.md#only-the-scenes-with-mosaics).
+- [Choose scenes to restore](docs/en/segments.md), [scan a selected range](docs/en/segments.md#mosaic-scanning) or [let Jasna find scenes automatically](docs/en/segments.md#only-the-scenes-with-mosaics).
   Jasna can copy long stretches without mosaics at their original quality.
-- [Queue videos](docs/en/gui.md#the-queue) and pick a preset for each one.
-- [Pause and continue](docs/en/models.md#pause-and-continue) long LTX jobs.
+- [Export mosaic times and bounding boxes to JSON](docs/en/cli.md#find-mosaics-without-restoring) with `--scan-output`. Set `--scan-interval` to choose how often to check.
+- [Queue videos](docs/en/gui.md#the-queue) and pick a preset for each one. Each preset can have its own [filename pattern](docs/en/gui.md#output-settings).
+- [Pause and continue](docs/en/models.md#pause-and-continue) long LTX jobs. For whole videos, step 4 restarts if interrupted.
 - [Upscale, sharpen or adjust colors](docs/en/advanced_processing.md), even without mosaic restoration.
 - [Double the frame rate](docs/en/gui.md#frame-generation) for smoother motion on RTX 40 and 50 cards.
 - [Restore VR180 videos](docs/en/vr180.md) and [still images](docs/en/models.md#still-image-restoration-sd-15).

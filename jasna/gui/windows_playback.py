@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Kruk2 and contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Windows-only playback helpers: a 1 ms timer resolution while the player is open, and the
 presenter that paints restored frames onto the player's video widget in step with the display."""
 
