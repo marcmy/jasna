@@ -124,12 +124,13 @@ def download_sd15_bundle(
     if progress_callback is not None:
         kwargs["tqdm_class"] = _progress_tqdm_class(progress_callback)
     if mirror_preferred():
-        import httpx
+        # Use the same HTTP exception type as the installed Hub client.
+        from huggingface_hub.errors import HTTPError
 
         try:
             snapshot_download(**kwargs, endpoint=HF_MIRROR_ENDPOINT)
             return
-        except (OSError, httpx.HTTPError) as error:
+        except (OSError, HTTPError) as error:
             logger.warning("Downloading from %s failed (%s); trying huggingface.co", HF_MIRROR_ENDPOINT, error)
     snapshot_download(**kwargs)
 

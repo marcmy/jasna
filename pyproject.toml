@@ -27,7 +27,8 @@ dependencies = [
   "jeepney; sys_platform == 'linux'",
   "python-vlc==3.0.21203",
   # Older versions cannot reconstruct YOLO checkpoints under the release's weights-only policy.
-  "ultralytics>=8.4.96,<8.5",
+  # 8.4.216 enumerates CUDA devices even for CPU exports (parse_device), which breaks CPU-only YOLO exports.
+  "ultralytics>=8.4.96,<8.4.216",
   # Not imported directly; ultralytics needs it to export YOLO models for TensorRT.
   "onnx",
   "cryptography>=42",
@@ -35,6 +36,7 @@ dependencies = [
 
 [project.scripts]
 jasna = "jasna.main:main"
+jasna-player = "jasna.gui.player_app:main"
 
 [project.optional-dependencies]
 nvidia = [
@@ -66,7 +68,7 @@ amd = [
   "triton-windows==3.8.0.post29; sys_platform == 'win32'",
   # AMD runs RF-DETR through the rfdetr torch model (ROCm), not ONNX/MIGraphX,
   # which sidesteps the Windows-only MIGraphX wheels (see issue #240).
-  "rfdetr==1.8.3",
+  "rfdetr==1.13.2",
   # Newer transformers imports FSDP while resolving AutoBackbone, but the
   # Windows ROCm torch wheel intentionally has no distributed_c10d extension.
   "transformers==5.1.0",

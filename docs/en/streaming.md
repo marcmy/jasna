@@ -17,9 +17,14 @@ On Windows use the same file as the app: `jasna.exe --stream`.
 Useful options: `--stream-port` (default `8765`) and `--no-browser` if you want
 to open the player yourself.
 
-Other devices on your network can open the player too, with no password, and
-play any video on this PC. Use streaming only on a network you trust and never
-open its port to the internet. To allow only this PC, add
+The player can open videos under the working directory, or under the input
+video's directory if you supplied `--input`. To share another directory, start
+Jasna with `--stream-root /path/to/videos`. You can enter a path relative to
+that directory or a full path inside it.
+
+Other devices on your network can open the player and videos within this
+directory without a password. Use streaming only on a network you trust and
+never open its port to the internet. To allow only this PC, add
 `--stream-host 127.0.0.1`. On another device, open the player by this PC's IP
 address (for example `http://192.168.1.20:8765`), not by its name.
 

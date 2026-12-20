@@ -477,6 +477,10 @@ def build_parser() -> argparse.ArgumentParser:
         help=CLI_HELP["stream_host"],
     )
     streaming.add_argument(
+        "--stream-root",
+        help=CLI_HELP["stream_root"],
+    )
+    streaming.add_argument(
         "--stream-port",
         type=int,
         default=8765,
@@ -492,6 +496,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-browser",
         action="store_true",
         help=CLI_HELP["no_browser"],
+    )
+    streaming.add_argument(
+        "--player",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="VIDEO",
+        help=CLI_HELP["player"],
     )
 
     encoding = parser.add_argument_group("Encoding")

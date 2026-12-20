@@ -324,7 +324,8 @@ def hidpi(request):
         ctk.set_window_scaling(1.0)
 
 
-requires_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+_CUDA_AVAILABLE = torch.cuda.is_available()
+requires_gpu = pytest.mark.skipif(not _CUDA_AVAILABLE, reason="needs a GPU")
 requires_nvidia = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None, reason="needs an NVIDIA GPU"
 )
@@ -356,9 +357,8 @@ def cuda_total_memory(monkeypatch):
     """Report a GPU with the given bytes of VRAM, e.g. ``use(24 << 30)``."""
     import torch
 
-    # Initialize with real properties before tests simulate CUDA availability.
-    if torch.cuda.is_available():
-        torch.cuda.init()
+    if _CUDA_AVAILABLE:
+        torch.cuda.init()  # torch's own start-up reads the real properties, so it runs first
 
     def use(total_bytes: int) -> None:
         monkeypatch.setattr(

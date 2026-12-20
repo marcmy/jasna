@@ -59,7 +59,7 @@ def test_frozen_config_scan_skips_source(caplog, monkeypatch, torch_config):
     torch_config(inductor_config, compile_threads=inductor_config.compile_threads)
     monkeypatch.setattr(codecache, "torch_key", codecache.torch_key_cache(lambda: b"source"))
     with (
-        patch.object(torch.jit, "interface"),
+        patch.object(torch.jit, "interface", create=True),
         patch.object(
             _config_module,
             "get_assignments_with_compile_ignored_comments",
@@ -82,9 +82,21 @@ def test_source_build_keeps_config_scan(monkeypatch):
     monkeypatch.setattr(_frozen, "_patched", False)
     monkeypatch.setattr(_frozen, "is_frozen", lambda: False)
     scan = _config_module.get_assignments_with_compile_ignored_comments
-    with patch.object(torch.jit, "interface"):
+    with patch.object(torch.jit, "interface", create=True):
         _frozen.patch_frozen_torch()
     assert _config_module.get_assignments_with_compile_ignored_comments is scan
+
+
+def test_patch_frozen_torch_without_jit_interface(monkeypatch):
+    import torch.jit
+    from jasna import _frozen
+
+    monkeypatch.setattr(_frozen, "_patched", False)
+    monkeypatch.setattr(_frozen, "is_frozen", lambda: False)
+    monkeypatch.delattr(torch.jit, "interface", raising=False)
+    _frozen.patch_frozen_torch()
+    assert _frozen._patched
+    assert not hasattr(torch.jit, "interface")
 
 
 def test_importing_pipeline_does_not_patch_frozen_torch():
@@ -312,7 +324,7 @@ def test_frozen_build_compiles_in_process_with_prebuilt_triton_modules(monkeypat
     expected.write_bytes(b"prebuilt fixture")
     from torch._inductor import codecache
     monkeypatch.setattr(codecache, "torch_key", codecache.torch_key_cache(lambda: b"source"))
-    with patch.object(torch.jit, "interface"):
+    with patch.object(torch.jit, "interface", create=True):
         _frozen.patch_frozen_torch()
 
     assert inductor_config.compile_threads == 1
