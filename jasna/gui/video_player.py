@@ -17,6 +17,7 @@ from tkinter import TclError, filedialog, messagebox
 
 from jasna.gui import scaling
 from jasna.gui.components import grab_modal
+from jasna.gui.file_dialogs import ask_open_file
 from jasna.locales import t
 from jasna.gui.models import AppSettings
 from jasna.gui.player_preferences import PlayerPreferences
@@ -498,10 +499,10 @@ class VideoPlayerDialog(ctk.CTkToplevel):
         initial_dir = self._preferences.video_folder
         if self._path is not None:
             initial_dir = str(self._path.parent)
-        selected = filedialog.askopenfilename(
+        selected = ask_open_file(
             parent=self,
             title=t("player_choose_video"),
-            initialdir=initial_dir or None,
+            initialdir=initial_dir or "",
             filetypes=[
                 (t("player_video_files"), patterns),
                 (t("player_all_files"), "*.*"),

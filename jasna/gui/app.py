@@ -25,7 +25,7 @@ from jasna.gui import activation_worker, update_worker
 from jasna.gui.update_dialog import UpdateDialog
 from jasna.gui.theme import Colors, Sizing, apply_ui_fonts
 from jasna.gui.components import (
-    XianyuQrDialog,
+    show_unofficial_notice,
     Toast,
     ShutdownCountdownDialog,
     CloseWhileProcessingDialog,
@@ -558,7 +558,9 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
             self._processor is not None and self._processor.is_running()
         ):
             return
-        from tkinter import filedialog, messagebox
+        from tkinter import messagebox
+
+        from jasna.gui.file_dialogs import ask_open_files
 
         settings = self._settings_panel.get_settings()
         if not valid_output_pattern(settings.output_pattern):
@@ -568,7 +570,8 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
             messagebox.showerror(t("output_pattern"), t("error_queue_output_pattern"), parent=self)
             return
 
-        files = filedialog.askopenfilenames(
+        files = ask_open_files(
+            parent=self,
             title=t("interactive_select_images"),
             filetypes=[
                 (t("file_type_image"), file_dialog_patterns(IMAGE_EXTENSIONS)),
@@ -878,7 +881,7 @@ class JasnaApp(ctk.CTk, TkinterDnD.DnDWrapper):
         if update.license_problem:
             self._show_from_tray()
         if update.license_problem == "unofficial_key":
-            XianyuQrDialog(self, unofficial_notice=True)
+            show_unofficial_notice(self)
         elif update.license_problem:
             from tkinter import messagebox
 
