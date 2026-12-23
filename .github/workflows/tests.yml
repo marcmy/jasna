@@ -96,3 +96,14 @@ jobs:
           --timeout 600 --timeout-method thread
           tests/test_gui_video_player.py tests/test_raw_player.py tests/test_preview_frames.py
           tests/test_locales.py
+
+      - name: AMD RF-DETR backbone smoke (distributed unavailable)
+        # The Windows ROCm torch build omits distributed_c10d. Exercise the
+        # pinned transformers/RF-DETR import and model construction in a
+        # CPU process with distributed support disabled before importing them.
+        shell: pwsh
+        run: |
+          $pins = python -c "import tomllib; print(*[x for x in tomllib.load(open('pyproject.toml', 'rb'))['project']['optional-dependencies']['amd'] if x.startswith(('transformers==', 'rfdetr=='))], sep=chr(10))"
+          python -m pip install @pins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/smoke_amd_backbone_no_distributed.py
