@@ -72,7 +72,7 @@ amd = [
   # 5.25.0 fixes GHSA-p9cj-vqc4-6qf6 and guards FSDP imports behind
   # is_torch_distributed_available(); older Windows ROCm or frozen builds may lack distributed_c10d.
   # Keep the non-distributed AutoBackbone smoke test in Windows CI.
-  "transformers==5.25.0",
+  "transformers==5.27.1",
   "numpy==2.4.4",
   # LTX kernels: the same wheels carry prebuilt HIP backends (Linux and Windows).
   "comfy-kitchen==0.2.38",
