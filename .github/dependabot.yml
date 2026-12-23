@@ -19,8 +19,8 @@ updates:
       - dependency-name: "python_vali"
       # PyAV must match the FFmpeg libraries linked by the VALI fork wheel.
       - dependency-name: "av"
-      # These pins are required by the AMD ROCm configuration. Review manually.
-      - dependency-name: "transformers"
+      # NumPy is pinned for the AMD ROCm configuration. Review manually.
+      # Transformers updates remain enabled and must pass the AMD backbone smoke tests.
       - dependency-name: "numpy"
       # The same kernel version is pinned in CI and both GPU extras.
       - dependency-name: "comfy-kitchen"
