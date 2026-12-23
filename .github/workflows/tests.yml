@@ -98,7 +98,7 @@ jobs:
           tests/test_locales.py
 
       - name: AMD RF-DETR backbone smoke (distributed unavailable)
-        # The Windows ROCm torch build omits distributed_c10d. Exercise the
+        # Some Windows ROCm builds have omitted distributed_c10d. Exercise the
         # pinned transformers/RF-DETR import and model construction in a
         # CPU process with distributed support disabled before importing them.
         shell: pwsh

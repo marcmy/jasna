@@ -70,7 +70,7 @@ amd = [
   # which sidesteps the Windows-only MIGraphX wheels (see issue #240).
   "rfdetr==1.13.2",
   # 5.25.0 fixes GHSA-p9cj-vqc4-6qf6 and guards FSDP imports behind
-  # is_torch_distributed_available(); Windows ROCm lacks distributed_c10d.
+  # is_torch_distributed_available(); older Windows ROCm or frozen builds may lack distributed_c10d.
   # Keep the non-distributed AutoBackbone smoke test in Windows CI.
   "transformers==5.25.0",
   "numpy==2.4.4",

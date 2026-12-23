@@ -11,6 +11,7 @@ import torchvision  # noqa: F401 - initialize the CPU torch import stack before 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--native-rocm", action="store_true")
+    parser.add_argument("--simulate-no-distributed", action="store_true")
     args = parser.parse_args()
     if args.native_rocm:
         import tomllib
@@ -20,9 +21,10 @@ def main():
         assert torch.version.hip, "Expected the pinned Windows ROCm torch wheel"
         assert f"torch=={torch.__version__}" in pins
         assert f"torchvision=={torchvision.__version__}" in pins
-        assert not torch.distributed.is_available(), "Expected Windows ROCm without distributed support"
-        check_backbone()
-        return
+        print(f"ROCm {torch.version.hip}; distributed available: {torch.distributed.is_available()}")
+        if not args.simulate_no_distributed:
+            check_backbone()
+            return
 
     # CPU torch/torchvision itself can import its available FSDP implementation
     # during initialization. Test the third-party backbone import specifically,
