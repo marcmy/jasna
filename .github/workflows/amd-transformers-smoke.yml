@@ -1,0 +1,59 @@
+name: AMD Transformers compatibility
+
+on:
+  pull_request:
+    paths:
+      - "pyproject.toml"
+      - ".github/dependabot.yml"
+      - ".github/workflows/amd-transformers-smoke.yml"
+      - "scripts/smoke_amd_backbone_no_distributed.py"
+      - "jasna/mosaic/rfdetr_torch_runner.py"
+  push:
+    branches: [main]
+    paths:
+      - "pyproject.toml"
+      - ".github/dependabot.yml"
+      - ".github/workflows/amd-transformers-smoke.yml"
+      - "scripts/smoke_amd_backbone_no_distributed.py"
+      - "jasna/mosaic/rfdetr_torch_runner.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-rocm-backbone:
+    name: Windows (ROCm torch, CPU backbone)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PYTHONUNBUFFERED: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      HF_HUB_OFFLINE: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install pinned Windows ROCm wheels
+        shell: pwsh
+        run: |
+          $pins = python -c "import tomllib; print(*[x for x in tomllib.load(open('pyproject.toml', 'rb'))['project']['optional-dependencies']['amd'] if x.startswith(('torch==', 'torchvision=='))], sep=chr(10))"
+          if ($LASTEXITCODE -ne 0 -or $pins.Count -ne 2) { throw 'Expected two ROCm torch pins' }
+          # No architecture packs are needed for CPU-only import and model construction.
+          python -m pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ @pins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install pinned RF-DETR and Transformers
+        shell: pwsh
+        run: |
+          $pins = python -c "import tomllib; print(*[x for x in tomllib.load(open('pyproject.toml', 'rb'))['project']['optional-dependencies']['amd'] if x.startswith(('transformers==', 'rfdetr=='))], sep=chr(10))"
+          if ($LASTEXITCODE -ne 0 -or $pins.Count -ne 2) { throw 'Expected two backbone pins' }
+          python -m pip install @pins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+      - name: Native non-distributed ROCm backbone smoke
+        run: python scripts/smoke_amd_backbone_no_distributed.py --native-rocm

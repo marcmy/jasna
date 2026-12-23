@@ -1,5 +1,6 @@
 """Exercise the AMD RF-DETR backbone import without torch distributed support."""
 
+import argparse
 import builtins
 from unittest.mock import patch
 
@@ -8,6 +9,21 @@ import torchvision  # noqa: F401 - initialize the CPU torch import stack before 
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--native-rocm", action="store_true")
+    args = parser.parse_args()
+    if args.native_rocm:
+        import tomllib
+        from pathlib import Path
+
+        pins = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["optional-dependencies"]["amd"]
+        assert torch.version.hip, "Expected the pinned Windows ROCm torch wheel"
+        assert f"torch=={torch.__version__}" in pins
+        assert f"torchvision=={torchvision.__version__}" in pins
+        assert not torch.distributed.is_available(), "Expected Windows ROCm without distributed support"
+        check_backbone()
+        return
+
     # CPU torch/torchvision itself can import its available FSDP implementation
     # during initialization. Test the third-party backbone import specifically,
     # including imports satisfied from sys.modules, rather than blocking torch's
@@ -32,7 +48,9 @@ def main():
 
 def check_backbone():
     from transformers import AutoBackbone, Dinov2Config
-    from rfdetr import RFDETRSegNano  # noqa: F401
+    from rfdetr import RFDETRSegNano
+    from rfdetr.config import PretrainWeightsCompatibilityWarning  # noqa: F401
+    from rfdetr.models.weights import interpolate_position_embeddings  # noqa: F401
 
     config = Dinov2Config(
         image_size=28,
@@ -47,6 +65,10 @@ def check_backbone():
     with torch.no_grad():
         outputs = model(pixel_values=torch.zeros(1, 3, 28, 28))
     assert outputs.feature_maps
+
+    # Exercise the same constructor used by Jasna's AMD runner (no checkpoint or GPU).
+    wrapper = RFDETRSegNano(num_classes=2, pretrain_weights=None, device="cpu")
+    assert wrapper.model.model is not None
 
 
 if __name__ == "__main__":
